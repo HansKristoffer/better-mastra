@@ -12,6 +12,7 @@ export {
 	buildClientActionTools,
 	CLIENT_ACTION_DISPATCHER_TOOL,
 	type ClientToolDef,
+	clientActionToolSet,
 	clientToolDefSchema,
 	createClientActionDispatcherTool,
 	formatClientActionsSignal
@@ -32,6 +33,7 @@ export {
 	type ToolErrorMasking,
 	ToolRefusal,
 	type ToolKind,
+	type ToolName,
 	type ToolTier,
 	toToolName,
 	toToolSet,

@@ -229,6 +229,17 @@ export const tools = [
 const { tools: toolset, toolTiers } = toToolSet(tools) // for the turn plan
 ```
 
+Tiers are `read` (runs at once, in an eval too), `write` (runs at once, dry in an eval) and `approval` (waits for the user), or your own; every tier but `read` runs dry in an eval. `toToolName('tasks.create')` gives `tasks_create`, typed as that literal, for an id from a dotted procedure name.
+
+The page actions the client sends join the same plan through `clientActionToolSet`. It gives each one a tier, `approval` when it asks the user to confirm and `page` otherwise, and leaves out an action named like a server tool, so the page never decides what a server tool does:
+
+```ts
+const page = clientActionToolSet(body.clientTools ?? [], { serverTools: toolset })
+
+plan: { tools: toolset, clientTools: page.clientTools, toolTiers: { ...toolTiers, ...page.toolTiers } }
+page.approvalTools // the actions the panel asks to confirm; page.names lists them all
+```
+
 `better-mastra-tool-manifest src/tools.ts src/generated/tool-manifest.ts` writes the client's manifest from the same definitions; `--name` names the export, `--type Manifest:./types` annotates it with your type, and `--check` (for CI) fails when the file is out of date. On the client, `createToolRefresh(toolManifest, { tasks: refetchTasks })` is an `onToolResult` that refetches what each tool `invalidates`, typed so a namespace without a refetch fails the typecheck.
 
 `toolInputSchema(zodSchema)` describes a zod input for the model: dates as ISO strings, and without the regular expression zod writes for every string format (190 characters for a UUID, 330 for a datetime, on every request). A standard format loses its `pattern` and its `format`, except a date or time format, which is how the model knows what to write; a pattern you wrote with `.regex()` stays. The server validates with the zod schema either way. `{ stringChecks: 'full' }` sends zod's JSON Schema as it is.

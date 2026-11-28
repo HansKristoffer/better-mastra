@@ -24,8 +24,13 @@ type CreateToolOptions = Parameters<typeof createTool>[0]
 // biome-ignore lint/suspicious/noExplicitAny: any Mastra tool, whatever its schemas.
 type AnyTool = Tool<any, any, any, any, any, any, any>
 
-/** A tier: `read` runs at once, `approval` waits for the user's approval. Apps may add their own. */
-export type ToolTier = 'read' | 'approval' | (string & {})
+/**
+ * A tier: `read` runs at once and in an eval run too, `write` runs at once
+ * and answers with the dry-run marker in an eval run, `approval` waits for
+ * the user's approval. Every tier but `read` runs dry in an eval. Apps may
+ * add their own, such as `page` for a page action (`clientActionToolSet`).
+ */
+export type ToolTier = 'read' | 'write' | 'approval' | (string & {})
 
 /** Where the tool runs: on the server, or without `execute` in the client (`addToolOutput`). */
 export type ToolKind = 'server' | 'client'
@@ -396,9 +401,14 @@ export function toToolSet(definitions: readonly DefinedTool[]): {
 	}
 }
 
-/** `budget.getBudget` becomes `budget_getBudget`, a name every provider accepts. */
-export function toToolName(name: string): string {
-	return name.replaceAll('.', '_')
+/** A name with every `.` as `_`, as `toToolName` returns it. */
+export type ToolName<T extends string> = T extends `${infer Head}.${infer Tail}`
+	? `${Head}_${ToolName<Tail>}`
+	: T
+
+/** `budget.getBudget` becomes `budget_getBudget`, a name every provider accepts, in its type too. */
+export function toToolName<const T extends string>(name: T): ToolName<T> {
+	return name.replaceAll('.', '_') as ToolName<T>
 }
 
 function fillHiddenInputs(
