@@ -21,11 +21,12 @@ ESM only, Node 20+ or Bun. Every peer is optional and loaded only by the subpath
 | `better-mastra/models` | Model registry (`route/model@effort` ids), prompt caching, OpenRouter batching, pricing | `ai`, `@ai-sdk/provider`, a provider SDK per route |
 | `better-mastra/openrouter` | One OpenRouter route, synchronous, for building models at import time | `@openrouter/ai-sdk-provider` |
 | `better-mastra/turn` | `runChatTurn`, the chat agent, request context, reply suggestions, thread handlers | `@mastra/core`, `@mastra/memory`, `@mastra/ai-sdk`, `ai`, `zod` |
-| `better-mastra/protocol` | The wire contract: part names, refusal codes, outcomes, `chatTurnBodySchema`, the thread schemas | `zod` (`ai` types only); safe in a browser |
+| `better-mastra/protocol` | The wire contract: part names, refusal codes, outcomes, `chatTurnBodySchema`, the thread schemas, attachment urls | `zod` (`ai` types only); safe in a browser |
+| `better-mastra/attachments` | Files on chat messages: the part a thread stores, the readers that turn it back, the processor that shows images | `@mastra/core` and `ai` types only |
 | `better-mastra/hono` | The chat route (`POST`, stream, stop) and a local Mastra Studio mount | `hono` (Studio: `@mastra/hono`) |
 | `better-mastra/resumable` | Turns that keep running past a disconnect, reconnectable across replicas; a thread lock | a Redis client, or none |
 | `better-mastra/tools` | `defineTool`: a tool plus its tier, card and hidden inputs; deferred tools; dry runs | `@mastra/core`, `zod` |
-| `better-mastra/client` | Framework-free chat session: turns, approvals, client actions, resume, tool cards | `ai`, `zod` |
+| `better-mastra/client` | Framework-free chat session: turns, approvals, client actions, resume, tool cards, attachment drafts | `ai`, `zod` |
 | `better-mastra/react`, `better-mastra/vue` | Hooks/composables and `ToolParts` over a chat session | `ai`, `zod`, `react` or `vue` |
 | `better-mastra/react/markdown` | Streaming markdown for React Native, word by word with fade-in | `react-native`, `react-native-markdown-display` |
 | `better-mastra/dictation` (`/react`, `/vue`, `/server`) | Live speech to text with Soniox | `react` or `vue` for the bindings |
@@ -350,6 +351,65 @@ answerMarkdown.renderer.rules.link_open = (tokens, i, options, _env, self) => {
 
 const html = answerMarkdown.render(text)
 ```
+
+## Attachments (`better-mastra/attachments`)
+
+A file uploads first, through your own route; the message then carries an AI SDK file part whose url is `<scheme>:<id>`, which nothing can fetch. Before Mastra stores the message, `resolveMessages` turns each such part into a text part that names the file and, for a document, carries its text fenced as untrusted, with the attachment under `providerMetadata.<namespace>.attachment`. The stored thread holds no bytes and no URL that expires. `processor` puts the image after its line for each model call only, and `toFileParts` gives `getThread` the file part back.
+
+Storage stays yours: `load` gets each requested id with the filename its part gave and answers the caller's own attachments (and marks them sent), `loadImages` reads the images as bytes or an `https:` URL the provider fetches. Metadata under the namespace that a client sent is dropped from every part first, so a forged part cannot point at someone else's file.
+
+```ts
+import { attachmentRefs } from 'better-mastra/protocol' // also in better-mastra/client
+import { defineChatAttachments } from 'better-mastra/attachments'
+
+export const attachmentUrls = attachmentRefs({ scheme: 'attachment:', isId: isUuid })
+
+export const chatAttachments = defineChatAttachments<{ userId: string; threadId: string }>({
+	refs: attachmentUrls,
+	namespace: 'myapp',
+	// Claims an unsent upload for this thread in one statement, then answers what the thread holds.
+	load: (requested, { userId, threadId }) => db.ownAttachments(requested, userId, threadId), // [{ id, mediaType, kind, text, truncated }]
+	loadImages: async (ids, { requestContext, signal }) => {
+		// The caller's, sent in the thread this run is on (`MASTRA_THREAD_ID_KEY`).
+		const rows = await db.ownImages(ids, userOf(requestContext), threadOf(requestContext))
+		return new Map(rows.map((row) => [row.id, readObject(row.key, { signal })])) // a promise per image
+	},
+	onImageError: 'fail' // or 'skip': the line goes alone and `logger.warn` says why
+})
+
+createChatAgent({ id: 'chat', memory, processors: [chatAttachments.processor] })
+
+runChatTurn(request, {
+	prepare: async ({ scope, messages, threadKey }) => ({
+		requestContext: chatContext.create({ userId: scope.userId }, threadKey),
+		plan: planFor(scope),
+		messages: await chatAttachments.resolveMessages(messages, { userId: scope.userId, threadId: threadKey.threadId })
+	})
+})
+
+// getThread
+messages: page.messages.map(chatAttachments.toFileParts)
+```
+
+At most 20 ids resolve per request (`maxPerRequest`), and each attachment's content goes into a prompt once: a later part with the same id reads as a reference to the one above (`document.repeated`), and the image is not sent again. Each image is read once per request and reused by every model call of it; `imageTimeoutMs` (20 s) bounds the read even when `loadImages` ignores its signal. The name and id are quoted on one line and both fence markers are escaped, so neither a filename nor a document can write outside its fence. `describe` changes the text the model reads; `describeAttachment(attachment, document, { idLabel, truncatedNote })` is the default, for wrapping. `legacy` reads metadata your app stored before it adopted this.
+
+On the client, `createAttachmentDraft` (with `useAttachmentDraft` in `/react` and `/vue`) holds the files on the next message: each uploads when it is added, `parts()` are the finished ones and `uploading()` holds Send. The hooks cancel the uploads still running when the component unmounts or the scope ends, without an `onError`. The checks, the upload and every sentence stay yours:
+
+```ts
+const draft = useAttachmentDraft<File>({
+	maxCount: 5,
+	refuse: ({ name, size, mediaType }) => (isAllowed(mediaType, size) ? null : t('attachments.refused', { name })),
+	upload: async (file, { name, mediaType }, signal) =>
+		attachmentUrls.part({ id: await uploadAttachment(file, name, mediaType, signal), name, mediaType }),
+	onError: (message) => toast(message),
+	tooMany: (count) => t('attachments.tooMany', { count }),
+	uploadFailed: (name) => t('attachments.uploadFailed', { name })
+})
+
+if (!draft.uploading() && session.send(text, { files: draft.parts() })) draft.reset()
+```
+
+`mediaTypeOf(file, extra?)` is the type a browser left empty, read from the extension.
 
 ## Runtime presets
 

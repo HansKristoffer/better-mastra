@@ -1,4 +1,5 @@
 export * from './actions.js'
+export * from './attachments.js'
 export * from './cards.js'
 export * from './chat.js'
 export * from './errors.js'
@@ -15,6 +16,10 @@ export * from './tool-labels.js'
 export * from './turn.js'
 export * from './view.js'
 export {
+	type AttachmentRef,
+	type AttachmentRefs,
+	type AttachmentRefsOptions,
+	attachmentRefs,
 	type ChatErrorCode,
 	type ChatErrorRefusal,
 	type ChatErrors,

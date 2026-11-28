@@ -1,13 +1,15 @@
 /**
  * The chat's wire contract, for the server and the client alike: the part
  * names a turn streams, the refusal codes, the stop reasons, the turn
- * outcomes and the schemas of a request body. It imports only `zod` and the
+ * outcomes, the schemas of a request body and the attachment url codec. It imports only `zod` and the
  * AI SDK's types, so a schema file shared with a browser or React Native
  * bundle can import it. `/turn`, `/client` and `/tools` re-export from here.
  */
 
 import type { UIMessage } from 'ai'
 import { z } from 'zod'
+
+export * from './attachments.js'
 
 // PARTS
 

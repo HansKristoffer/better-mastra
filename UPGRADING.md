@@ -16,7 +16,7 @@ Each name must appear on one line. With npm, `npm ls @mastra/core zod ai` shows 
 
 ## 0.12.0
 
-No export was removed or renamed, and no existing union requires new switch cases. Dictation moves to the Soniox model that keeps working after 2026-12-15, one eval check now catches writes it used to miss, and new helpers replace glue the apps wrote by hand: eval adapters, thread schemas and route shorthands on the server, and the turn view, composer, tool status and dictation field in the chat clients.
+No export was removed or renamed, and no existing union requires new switch cases. Dictation moves to the Soniox model that keeps working after 2026-12-15, one eval check now catches writes it used to miss, and new helpers replace glue the apps wrote by hand: eval adapters, thread schemas and route shorthands on the server, the turn view, composer, tool status and dictation field in the chat clients, and a new `better-mastra/attachments` for files on chat messages.
 
 ### Default behaviour changes
 
@@ -98,6 +98,139 @@ const isMessageWorking = (message: UIMessage) =>
 ```
 
 In React (and React Native), `useChatSession(session, { turnView: { reasoningVisible: false } })` returns `view` and `respondToApproval`, and `useChatComposer(state)` returns `{ text, setText, canSend, submit }`.
+
+### Adopting attachments
+
+Four pieces, all optional until you adopt them:
+
+- `attachmentRefs({ scheme, isId? })` in `better-mastra/protocol` (and `/client`): the `part()` and `idOf()` of your `scheme:id` urls.
+- `defineChatAttachments({ refs, namespace, load, loadImages, … })` in `better-mastra/attachments`: `resolveMessages` for `prepare`, `processor` for `createChatAgent`, `toFileParts` for `getThread`, `storedOf` for anything else that reads a stored part.
+- `createAttachmentDraft` and `mediaTypeOf` in `better-mastra/client`; `useAttachmentDraft` in `/vue` and `/react`.
+- `describeAttachment(attachment, document, { idLabel, truncatedNote })`, the default text the model reads, to wrap in `describe`.
+
+What changes in behaviour when you adopt it:
+
+- The metadata a new message stores is `providerMetadata.<namespace>.attachment = { id, name, mediaType, kind }`. Threads stored before have your old field names; `legacy` reads them, so wire it.
+- Metadata under the namespace is stripped from every message a client sends, not only user messages.
+- A document's text is fenced as the person's material (`<attached-file>`), with a note when it was cut short. Both fence markers are escaped inside it, and the file's name and id are quoted with their quotes and line breaks escaped, so a filename cannot write a line of its own.
+- Each attachment's content goes into a prompt once. A document's text sits in its first part, and the image follows its first line. A later part with the same id, in the same message or further back in the thread, reads `[Attached file "<name>" (attachment_id: "<id>") again, shown above]`. A `describe` of your own gets `document.repeated` (with `text: null`) for those parts.
+- The image read's deadline (`imageTimeoutMs`) holds even when your `loadImages`, or a promise it returns, ignores the signal.
+- Every model call of one request reuses the images the first one read (`processLLMRequest`'s `state`).
+- `onImageError` defaults to `'fail'`: a failed read throws `Could not load the attached image <id>.` with the read's error as `cause`. `'skip'` sends the line alone and calls `logger.warn('Could not load an attached image', { attachmentId, error_message })`.
+- A `URL` from `loadImages` that is not `https:` (a local object store) is fetched and sent as bytes.
+
+#### Wiring
+
+Your upload route, storage, ownership check, text extraction and size and type limits stay yours. The library takes over the message parts, the text the model reads, the forged-metadata strip, the image processor and the draft. Here uploads are rows of an `attachment` table owned by a user and claimed by the thread they were first sent in. The claim is one conditional update, so two turns sent at once cannot both take an unsent upload, and every read checks the thread as well as the user:
+
+```ts
+// shared with the client: the scheme:id urls
+import { attachmentRefs } from 'better-mastra/protocol'
+
+export const attachmentUrls = attachmentRefs({ scheme: 'attachment:', isId: (id) => isAttachmentId(id) })
+```
+
+```ts
+// server
+import { MASTRA_THREAD_ID_KEY } from '@mastra/core/request-context'
+import { defineChatAttachments, describeAttachment } from 'better-mastra/attachments'
+
+/** What threads stored before 0.12.0 carry under `myapp.attachment`, if you stored other field names. */
+const LegacyAttachmentSchema = z.object({
+	id: z.string(),
+	name: z.string(),
+	contentType: z.string(),
+	kind: z.enum(['image', 'document'])
+})
+
+export const chatAttachments = defineChatAttachments<{ userId: string; threadId: string }>({
+	refs: attachmentUrls,
+	namespace: 'myapp',
+	// onImageError: 'fail' and a 20 s image read are the defaults; pass 'skip' to send the line alone.
+	describe: (attachment, document) =>
+		describeAttachment(attachment, document, { truncatedNote: '[Cut at 100,000 characters]' }),
+	legacy: (stored) => {
+		const old = LegacyAttachmentSchema.safeParse(stored)
+		return old.success
+			? { id: old.data.id, name: old.data.name, mediaType: old.data.contentType, kind: old.data.kind }
+			: null
+	},
+	// The caller's own attachments among the requested ones, with document text; also marks them sent.
+	load: async (requested, { userId, threadId }) => {
+		const ids = requested.map((request) => request.id)
+		// Claim first: an unsent upload goes to this thread in one statement, so a turn
+		// running at the same time on another thread finds it taken.
+		await db.attachment.updateMany({ where: { id: { in: ids }, userId, threadId: null }, data: { threadId } })
+		// Then only what this thread holds, whether claimed now or sent here before.
+		const rows = await db.attachment.findMany({ where: { id: { in: ids }, userId, threadId } })
+		return rows.map((row) => ({
+			id: row.id,
+			name: row.name,
+			mediaType: row.contentType,
+			kind: row.kind,
+			text: row.text,
+			truncated: row.textTruncated
+		}))
+	},
+	// Bytes, or an https URL the provider fetches (a signed URL); read once per request.
+	loadImages: async (ids, { requestContext, signal }) => {
+		const userId = requestContext && caller.find(requestContext)?.userId
+		// The thread the run is on: `create(values, threadKey)` of `defineRequestContext` sets it.
+		const threadId = requestContext?.get(MASTRA_THREAD_ID_KEY)
+		if (!userId || typeof threadId !== 'string') return new Map()
+		const rows = await db.attachment.findMany({ where: { id: { in: ids }, userId, threadId, kind: 'image' } })
+		return new Map(rows.map((row) => [row.id, storage.read(row.key, { signal })]))
+	}
+})
+
+// runChatTurn's prepare returns the turn (PreparedChatTurn) with the resolved messages
+prepare: async ({ scope, messages, threadKey }) => {
+	const requestContext = chatContext.create({ userId: scope.userId }, threadKey)
+	caller.set(requestContext, scope)
+	return {
+		requestContext,
+		plan: planFor(scope),
+		messages: await chatAttachments.resolveMessages(messages, { userId: scope.userId, threadId: threadKey.threadId })
+	}
+}
+// createChatAgent
+processors: [chatAttachments.processor]
+// getThread
+messages: page.messages.map(chatAttachments.toFileParts)
+```
+
+```ts
+// client (Vue; React has the same hook)
+import { useAttachmentDraft } from 'better-mastra/vue'
+
+const attachments = useAttachmentDraft<File>({
+	maxCount: 10,
+	refuse: ({ name, size, mediaType }) => (isAllowed(mediaType, size) ? null : t('attachments.refused', { name })),
+	upload: async (file, { name, mediaType }, signal) => {
+		const uploaded = await uploadAttachment(file, { name, mediaType, signal })
+		return attachmentUrls.part({ id: uploaded.id, name: uploaded.name, mediaType: uploaded.mediaType })
+	},
+	onError: toast,
+	tooMany: (count) => t('attachments.tooMany', { count }),
+	uploadFailed: (name) => t('attachments.uploadFailed', { name })
+})
+// useChatComposer(thread, { files: attachments.parts, uploading: attachments.uploading })
+```
+
+What goes from the app: the metadata schemas, the strip of client metadata, the text and "could not be opened" helpers, the stored-part-to-file-part mapping, the image processor, the part and id helpers, a MIME-by-extension table (`mediaTypeOf` has the common ones) and the draft's state. The database tests of `load` stay.
+
+#### Check afterwards
+
+- Reopen a thread with an attachment sent before the upgrade: it shows as the file, and asking about its image still shows the image to the model. Both need `legacy`.
+- Send an image and a document in one message: the model describes the image, quotes the document, and a tool that takes the id gets it as written (`describeAttachment`'s `idLabel` names it).
+- An id that is not the caller's, or past the twentieth, reads `[Attached file "<name>" could not be opened]`; your database tests of `load` still cover ownership and marking an attachment sent.
+- A multi-step turn with an image reads it once: one `loadImages` call per request, not per step.
+- The model now reads a document fenced as untrusted; run the prompt evals that attach documents.
+- An alert or error mapping keyed on your old image-read error now sees `Could not load the attached image <id>.` (`'fail'`, with the read's error as `cause`) or the warning `Could not load an attached image` (`'skip'`).
+- Nothing reads `providerMetadata.<namespace>.attachment` directly any more: a grep for your namespace finds only `storedOf` callers.
+- The composer sends only when `uploading()` is false, and calls `reset()` after `session.send` returned true. Closing the composer while a file uploads cancels the upload and shows no error.
+- Send one unsent upload from two threads at once: one thread gets the file, the other reads it as could not be opened. An image of a thread's message does not load on a run of another thread.
+- Attach one document to two messages of a thread: the model gets its text once, and the second reads `… again, shown above`.
 
 ## 0.11.0
 
