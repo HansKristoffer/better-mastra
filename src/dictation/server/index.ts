@@ -49,7 +49,7 @@ export class SonioxKeyError extends Error {
 	}
 }
 
-export const SONIOX_DEFAULT_MODEL = 'stt-rt-v5'
+export const SONIOX_DEFAULT_MODEL = 'stt-rt-v6'
 
 const DEFAULT_EXPIRES_IN_SECONDS = 60
 const DEFAULT_MAX_SESSION_SECONDS = 600

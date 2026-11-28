@@ -38,7 +38,7 @@ describe('issueSonioxTemporaryKey', () => {
 			apiKey: 'temporary-key',
 			expiresAt: '2026-10-19T10:01:00Z',
 			websocketUrl: 'wss://stt-rt.eu.soniox.com/transcribe-websocket',
-			model: 'stt-rt-v5'
+			model: 'stt-rt-v6'
 		})
 	})
 
@@ -107,7 +107,7 @@ describe('issueSonioxTemporaryKey', () => {
 			[
 				{
 					region: 'eu',
-					model: 'stt-rt-v5',
+					model: 'stt-rt-v6',
 					expiresAt: '2026-10-19T10:01:00Z'
 				}
 			]

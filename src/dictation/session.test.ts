@@ -14,7 +14,7 @@ const KEY = {
 	apiKey: 'temporary-key',
 	expiresAt: '2099-01-01T00:00:00Z',
 	websocketUrl: 'wss://stt-rt.eu.soniox.com/transcribe-websocket',
-	model: 'stt-rt-v5'
+	model: 'stt-rt-v6'
 }
 
 const SAMPLES = new Float32Array([0, 0.5, -0.5])

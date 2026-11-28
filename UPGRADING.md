@@ -14,6 +14,12 @@ bun pm ls --all | grep -E " (@mastra/core|zod|ai)@" | sed -E 's/^[^@a-z]*//' | s
 
 Each name must appear on one line. With npm, `npm ls @mastra/core zod ai` shows the same and which package pulled in a second copy. Fix a duplicate by moving your own dependency into the range in better-mastra's `peerDependencies`.
 
+## 0.12.0
+
+### Default behaviour changes
+
+- **Dictation uses Soniox `stt-rt-v6`.** `SONIOX_DEFAULT_MODEL`, and so `issueSonioxTemporaryKey` without a `model`, moved from `stt-rt-v5` to `stt-rt-v6`, because Soniox removes v5 on 2026-12-15. The websocket config is unchanged. If you pinned `model: 'stt-rt-v5'` or kept your own constant for it, drop it. Check afterwards: dictate one sentence in each language you hint, and confirm the transcript still arrives word by word.
+
 ## 0.11.0
 
 No export was removed or renamed, and no existing union requires new switch cases. Several defaults changed for better prompt-cache hit rates, latency and safety, and new helpers remove boilerplate from apps.
