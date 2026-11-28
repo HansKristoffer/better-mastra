@@ -1,6 +1,6 @@
 import { GlobalRegistrator } from '@happy-dom/global-registrator'
-import { afterAll, describe, expect, test } from 'bun:test'
-import { createUIMessageStreamResponse } from 'ai'
+import { afterAll, describe, expect, mock, test } from 'bun:test'
+import { createUIMessageStreamResponse, type FileUIPart } from 'ai'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { z } from 'zod'
@@ -9,6 +9,8 @@ import {
 	createCardRegistry,
 	createChatSession,
 	createScreenContextStack,
+	type ChatTurnState,
+	type RestoredDraft,
 	type ToolPart
 } from '../client/index.js'
 
@@ -28,8 +30,13 @@ GlobalRegistrator.register()
 Object.assign(globalThis, native)
 
 const { act, renderHook } = await import('@testing-library/react')
-const { ToolParts, useChatSession, useScreenContext, useWordReveal } =
-	await import('./index.js')
+const {
+	ToolParts,
+	useChatComposer,
+	useChatSession,
+	useScreenContext,
+	useWordReveal
+} = await import('./index.js')
 
 afterAll(() => GlobalRegistrator.unregister())
 
@@ -88,6 +95,224 @@ describe('useChatSession', () => {
 			return createElement('span', null, state.turn.kind)
 		}
 		expect(renderToStaticMarkup(createElement(View))).toBe('<span>idle</span>')
+	})
+
+	test('reads the turn view of a stored approval, and answers it', async () => {
+		const bodies: string[] = []
+		const session = createChatSession({
+			threadId: 'thread-approval',
+			transport: {
+				api: 'https://api.test/chat',
+				fetch: async (_input, init) => {
+					bodies.push(String(init?.body))
+					return createUIMessageStreamResponse({
+						stream: new ReadableStream({
+							start(controller) {
+								controller.enqueue({ type: 'finish' })
+								controller.close()
+							}
+						})
+					})
+				}
+			}
+		})
+		session.showStored({
+			messages: [
+				{ id: 'u1', role: 'user', parts: [{ type: 'text', text: 'Omdøb' }] },
+				{
+					id: 'a1',
+					role: 'assistant',
+					parts: [
+						{
+							type: 'dynamic-tool',
+							toolName: 'renameGoal',
+							toolCallId: 'c1',
+							state: 'input-available',
+							input: { name: 'Bil' }
+						}
+					]
+				}
+			],
+			pendingChanges: [
+				{
+					kind: 'approval',
+					runId: 'r1',
+					toolCallId: 'c1',
+					toolName: 'renameGoal',
+					approvalId: 'r1::c1'
+				}
+			]
+		})
+		const { result, rerender } = renderHook(() =>
+			useChatSession(session, { throttleMs: 0, turnView: { loading: false } })
+		)
+		const { view, respondToApproval } = result.current
+
+		expect(view).toMatchObject({
+			waiting: true,
+			listStatus: 'ready',
+			latestAssistantId: 'a1',
+			pendingApproval: { approvalId: 'r1::c1', input: { name: 'Bil' } }
+		})
+
+		rerender()
+
+		expect(result.current.view).toBe(view)
+		expect(result.current.respondToApproval).toBe(respondToApproval)
+
+		expect(respondToApproval('r1::other', true)).toBe(false)
+
+		await act(async () => {
+			expect(respondToApproval('r1::c1', true)).toBe(true)
+			await new Promise((resolve) => setTimeout(resolve, 20))
+		})
+
+		// Answered: a second press of the same dialog sends nothing.
+		expect(respondToApproval('r1::c1', true)).toBe(false)
+		expect(bodies).toHaveLength(1)
+		expect(bodies[0]).toContain('"approved":true')
+	})
+})
+
+describe('useChatComposer', () => {
+	const file: FileUIPart = {
+		type: 'file',
+		mediaType: 'image/png',
+		url: 'asset:1'
+	}
+	const busy: ChatTurnState = {
+		kind: 'streaming',
+		userTurn: {
+			queued: undefined,
+			retried: false,
+			followUps: 0,
+			answering: [],
+			resumedRunIds: [],
+			resume: undefined,
+			watching: false
+		}
+	}
+	const props = (
+		overrides: {
+			turn?: ChatTurnState
+			restoredDraft?: RestoredDraft
+			files?: FileUIPart[]
+			uploading?: boolean
+		} = {}
+	) => overrides
+
+	test('puts a held message back once, only into an empty field', () => {
+		const clearRestoredDraft = mock((_sequence: number) => {})
+		const send = mock(() => true)
+		const { result, rerender } = renderHook(
+			({ restoredDraft }: ReturnType<typeof props>) =>
+				useChatComposer({
+					turn: { kind: 'idle' },
+					restoredDraft,
+					send,
+					clearRestoredDraft
+				}),
+			{ initialProps: props({ restoredDraft: { text: 'Juni?', sequence: 1 } }) }
+		)
+
+		expect(result.current.text).toBe('Juni?')
+		expect(clearRestoredDraft).toHaveBeenCalledWith(1)
+
+		act(() => result.current.setText('Noget andet'))
+		rerender(props({ restoredDraft: { text: 'Juli?', sequence: 2 } }))
+
+		expect(result.current.text).toBe('Noget andet')
+		expect(clearRestoredDraft).toHaveBeenCalledWith(2)
+	})
+
+	test('acknowledges a held message once under StrictMode', () => {
+		const clearRestoredDraft = mock((_sequence: number) => {})
+		const restoredDraft = { text: 'Juni?', sequence: 1 }
+		const { result } = renderHook(
+			() =>
+				useChatComposer({
+					turn: { kind: 'idle' },
+					restoredDraft,
+					send: () => true,
+					clearRestoredDraft
+				}),
+			{ reactStrictMode: true }
+		)
+
+		expect(result.current.text).toBe('Juni?')
+		expect(clearRestoredDraft).toHaveBeenCalledTimes(1)
+		expect(clearRestoredDraft).toHaveBeenCalledWith(1)
+	})
+
+	test('sends the text set in the same handler', () => {
+		const send = mock((_text: string) => true)
+		const { result } = renderHook(() =>
+			useChatComposer({
+				turn: { kind: 'idle' },
+				restoredDraft: undefined,
+				send,
+				clearRestoredDraft: () => {}
+			})
+		)
+		let sent = false
+
+		act(() => {
+			result.current.setText('Hvad med juli?')
+			sent = result.current.submit()
+		})
+
+		expect(sent).toBe(true)
+		expect(send).toHaveBeenCalledWith('Hvad med juli?', undefined)
+		expect(result.current.text).toBe('')
+	})
+
+	test('queues text while the turn runs, but never a message with files or during an upload', () => {
+		const send = mock(
+			(_text: string, _options?: { files?: readonly FileUIPart[] }) => true
+		)
+		const { result, rerender } = renderHook(
+			({
+				turn = { kind: 'idle' },
+				files = [],
+				uploading = false
+			}: ReturnType<typeof props>) =>
+				useChatComposer(
+					{
+						turn,
+						restoredDraft: undefined,
+						send,
+						clearRestoredDraft: () => {}
+					},
+					{ files: () => files, uploading: () => uploading }
+				),
+			{ initialProps: props() }
+		)
+
+		expect(result.current.canSend).toBe(false)
+
+		act(() => result.current.setText('Og så?'))
+		rerender(props({ turn: busy }))
+
+		expect(result.current.canSend).toBe(true)
+
+		rerender(props({ turn: busy, files: [file] }))
+
+		expect(result.current.canSend).toBe(false)
+		expect(result.current.submit()).toBe(false)
+
+		rerender(props({ files: [file], uploading: true }))
+
+		expect(result.current.canSend).toBe(false)
+
+		rerender(props({ files: [file] }))
+		let sent = false
+		act(() => {
+			sent = result.current.submit()
+		})
+
+		expect(sent).toBe(true)
+		expect(send).toHaveBeenCalledWith('Og så?', { files: [file] })
+		expect(result.current.text).toBe('')
 	})
 })
 
@@ -175,5 +400,71 @@ describe('ToolParts', () => {
 		)
 
 		expect(html).toBe('<ul><i>search</i><i>lookup</i></ul><b>2</b>')
+	})
+
+	test('tells each run of steps whether it is working and how many failed', () => {
+		const registry = createCardRegistry({
+			schemas: {},
+			toolCard: () => undefined
+		})
+		const part = (toolCallId: string, state: string) =>
+			({
+				type: 'dynamic-tool',
+				toolName: 'search',
+				toolCallId,
+				state,
+				input: {},
+				...(state === 'output-error' ? { errorText: 'x' } : {})
+			}) as ToolPart
+		const render = (busy: boolean) =>
+			renderToStaticMarkup(
+				createElement(ToolParts<Record<never, never>>, {
+					parts: [part('s1', 'output-error'), part('s2', 'input-available')],
+					registry,
+					busy,
+					cards: { generic: () => null },
+					Steps: ({ working, failed }) =>
+						createElement('p', null, `${working}:${failed}`)
+				})
+			)
+
+		expect(render(true)).toBe('<p>true:1</p>')
+		expect(render(false)).toBe('<p>false:2</p>')
+	})
+
+	test("takes an app's own fold that leaves out working and failed", () => {
+		const part = {
+			type: 'dynamic-tool',
+			toolName: 'search',
+			toolCallId: 's1',
+			state: 'output-available',
+			input: {},
+			output: {}
+		} as ToolPart
+		const registry = {
+			fold: (parts: readonly ToolPart[]) => [
+				{
+					kind: 'steps' as const,
+					key: 's1',
+					cards: parts.map((each) => ({
+						kind: 'generic' as const,
+						toolName: 'search',
+						part: each
+					}))
+				}
+			]
+		}
+
+		expect(
+			renderToStaticMarkup(
+				createElement(ToolParts<Record<never, never>>, {
+					parts: [part],
+					registry,
+					cards: { generic: () => null },
+					Steps: ({ working, failed }) =>
+						createElement('p', null, `${working}:${failed}`)
+				})
+			)
+		).toBe('<p>false:0</p>')
 	})
 })
