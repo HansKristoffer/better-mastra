@@ -554,6 +554,15 @@ run: (testCase, { modelId }) =>
 
 `toEvalUsage` names no model, so each report is priced as the model under evaluation even when the plan still names the production one.
 
+`caseJudge(judge, { buckets })` turns a `defineJudge` judge into the config's `judge`. It tells the judge what a good answer does, from the case's bucket sentence, its expected tools (`expect.tools`, `expect.anyTool`) and its `expect.expectations`. `caseTask(testCase, { buckets })` builds the same sentence for a judge you call yourself:
+
+```ts
+judge: caseJudge(judge, {
+	buckets: { answer: 'Answers from what the tools hold, changing nothing.', act: 'Carries out the request.' },
+	context: (testCase) => ({ organizationId: personas[testCase.persona].organizationId }) // what `generate` gets
+})
+```
+
 `checkTrace` (the default `check`) counts a call as a write for `expect: { noWrites: true }` when it was held for approval or answered with the dry-run marker, which every tool that is not tier `read` returns in an eval run. Pass `isWrite` for the client actions that edit something; it adds to those, it does not replace them.
 
 For Mastra's own `runEvals` and dataset experiments:
