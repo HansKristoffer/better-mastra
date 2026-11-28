@@ -8,7 +8,9 @@
  */
 
 import { type Context, type Env, Hono } from 'hono'
+import type { z } from 'zod'
 
+import { parseChatTurnBody } from '../turn/body.js'
 import { chatErrorResponse } from '../turn/errors.js'
 import { SSE_HEARTBEAT_MS, toChatStreamResponse } from '../turn/response.js'
 import type { ChatTurnRequest, ChatTurnResult } from '../turn/runChatTurn.js'
@@ -17,7 +19,37 @@ import type { ResumableStreams } from '../resumable/index.js'
 import { replayPrefixOf } from '../resumable/replay.js'
 import { toUserFacingMessage } from '../turn/stream.js'
 
+/**
+ * `createChatRoute`'s options with a `parseBody` of the app's. An interface
+ * an app's own options can extend; `ChatRouteSchemaOptions` is the variant
+ * with `bodySchema`.
+ */
 export interface ChatRouteOptions<
+	TAuth,
+	TBody extends ChatTurnBody,
+	E extends Env = Env
+> extends ChatRouteBaseOptions<TAuth, TBody, E> {
+	/** The checked body, or undefined for 400. A body that is not JSON arrives as undefined. */
+	parseBody(
+		json: unknown,
+		auth: TAuth
+	): Promise<TBody | undefined> | TBody | undefined
+	readonly bodySchema?: never
+}
+
+/** `createChatRoute`'s options with a `bodySchema` in place of `parseBody`. */
+export interface ChatRouteSchemaOptions<
+	TAuth,
+	TBody extends ChatTurnBody,
+	E extends Env = Env
+> extends ChatRouteBaseOptions<TAuth, TBody, E> {
+	/** Shorthand for `parseBody: (json) => parseChatTurnBody(bodySchema, json)`. */
+	readonly bodySchema: z.ZodType<TBody>
+	readonly parseBody?: never
+}
+
+/** What `ChatRouteOptions` and `ChatRouteSchemaOptions` share. */
+export interface ChatRouteBaseOptions<
 	TAuth,
 	TBody extends ChatTurnBody,
 	E extends Env = Env
@@ -25,11 +57,6 @@ export interface ChatRouteOptions<
 	readonly path: string
 	/** The caller, or null for 401. */
 	auth(c: Context<E>): Promise<TAuth | null>
-	/** The checked body, or undefined for 400. A body that is not JSON arrives as undefined. */
-	parseBody(
-		json: unknown,
-		auth: TAuth
-	): Promise<TBody | undefined> | TBody | undefined
 	runTurn(request: ChatTurnRequest<TAuth, TBody>): Promise<ChatTurnResult>
 	/** Keeps a turn running past a disconnect, reachable again by its thread. */
 	readonly resumable?: ResumableStreams
@@ -58,10 +85,18 @@ export function createChatRoute<
 	TAuth,
 	TBody extends ChatTurnBody,
 	E extends Env = Env
->(options: ChatRouteOptions<TAuth, TBody, E>): Hono<E> {
+>(
+	options:
+		ChatRouteOptions<TAuth, TBody, E> | ChatRouteSchemaOptions<TAuth, TBody, E>
+): Hono<E> {
 	const app = new Hono<E>()
 	const heartbeatMs = options.heartbeatMs ?? SSE_HEARTBEAT_MS
 	const { resumable } = options
+	const { bodySchema } = options
+	// Called as a method: an app's `parseBody` may read its own `this`.
+	const parseBody = bodySchema
+		? (json: unknown) => parseChatTurnBody(bodySchema, json)
+		: (json: unknown, auth: TAuth) => options.parseBody!(json, auth)
 	const refuse = (refusal: RouteRefusal) =>
 		chatErrorResponse(options.refusals?.[refusal] ?? refusal)
 
@@ -75,7 +110,7 @@ export function createChatRoute<
 		if (!auth) return refuse('unauthenticated')
 
 		const json: unknown = await c.req.raw.json().catch(() => undefined)
-		const body = await options.parseBody(json, auth)
+		const body = await parseBody(json, auth)
 
 		if (!body) return refuse('invalid_request')
 

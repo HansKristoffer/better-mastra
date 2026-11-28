@@ -123,13 +123,13 @@ export interface ChatTurnPlan {
 export interface ChatTurnBody {
 	readonly messages: readonly UIMessage[]
 	/** Resumes a suspended tool call (a change plan the user ticked). */
-	readonly resume?: ChatResume
-	readonly trigger?: 'submit-message' | 'regenerate-message'
+	readonly resume?: ChatResume | undefined
+	readonly trigger?: 'submit-message' | 'regenerate-message' | undefined
 }
 
 export interface ChatResume {
 	readonly runId: string
-	readonly toolCallId?: string
+	readonly toolCallId?: string | undefined
 	readonly data: Record<string, unknown>
 }
 
