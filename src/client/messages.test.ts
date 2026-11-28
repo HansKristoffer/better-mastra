@@ -10,12 +10,16 @@ import {
 	readReplySuggestions,
 	readStopReason,
 	selectRequestMessages,
-	toMessageBlocks
+	type ToolPart,
+	toMessageBlocks,
+	toolPartStatus
 } from './messages'
 import {
 	expiredChanges,
 	isApprovalStepAnswered,
+	type PendingApproval,
 	type PendingChange,
+	pendingApproval,
 	readWaitingChanges,
 	rebuildPendingApprovals
 } from './pending'
@@ -320,6 +324,65 @@ describe('readStopReason', () => {
 	})
 })
 
+describe('toolPartStatus', () => {
+	const of = (
+		state: Parameters<typeof tool>[1] | 'input-streaming' | 'output-denied'
+	) => ({ ...(tool('c', 'input-available') as ToolPart), state }) as ToolPart
+
+	test('reads a finished call the same whether the turn runs or not', () => {
+		for (const busy of [true, false]) {
+			expect(toolPartStatus(of('output-available'), { busy })).toBe('done')
+			expect(toolPartStatus(of('output-error'), { busy })).toBe('failed')
+			expect(toolPartStatus(of('output-denied'), { busy })).toBe('declined')
+			expect(toolPartStatus(of('approval-requested'), { busy })).toBe('waiting')
+		}
+	})
+
+	test('reads a call without a result as failed once the turn has ended: it never ran', () => {
+		for (const state of [
+			'input-streaming',
+			'input-available',
+			'approval-responded'
+		] as const) {
+			expect(toolPartStatus(of(state), { busy: true })).toBe('running')
+			expect(toolPartStatus(of(state), { busy: false })).toBe('failed')
+			expect(toolPartStatus(of(state), { busy: false, waiting: true })).toBe(
+				'waiting'
+			)
+		}
+	})
+
+	test('reads a marked change by its mark, not as waiting: it will never run', () => {
+		const expired = new Map([['c', 'expired' as const]])
+		const movedOn = new Map([['c', 'movedOn' as const]])
+
+		for (const state of ['approval-requested', 'input-available'] as const) {
+			expect(
+				toolPartStatus(of(state), { busy: false, changeMarks: expired })
+			).toBe('failed')
+			expect(
+				toolPartStatus(of(state), {
+					busy: false,
+					waiting: true,
+					changeMarks: movedOn
+				})
+			).toBe('declined')
+		}
+		expect(
+			toolPartStatus(of('output-available'), {
+				busy: false,
+				changeMarks: expired
+			})
+		).toBe('done')
+		expect(
+			toolPartStatus(of('approval-requested'), {
+				busy: false,
+				changeMarks: new Map([['other', 'expired' as const]])
+			})
+		).toBe('waiting')
+	})
+})
+
 describe('pending changes', () => {
 	const approval: PendingChange = {
 		kind: 'approval',
@@ -369,5 +432,39 @@ describe('pending changes', () => {
 		expect(expiredChanges(stored, [approval, run])).toEqual(
 			new Map([['call-9', 'expired']])
 		)
+	})
+
+	test("gives a stored approval without its input the server's", () => {
+		const { input: _input, ...withoutInput } = tool(
+			'call-1',
+			'input-available',
+			'updateGoal'
+		) as ToolPart
+		const rebuilt = rebuildPendingApprovals(
+			[assistant('a1', [withoutInput as UIMessage['parts'][number]])],
+			[{ ...approval, input: { goal: 'Bil' } }]
+		)
+
+		expect(readWaitingChanges(rebuilt[0] as UIMessage)).toEqual([
+			{ ...approval, input: { goal: 'Bil' } }
+		])
+	})
+
+	test('gives the waiting approval the input of its tool part', () => {
+		const messages = [
+			assistant('a1', [
+				{
+					...(tool('call-1', 'approval-requested', 'updateGoal') as ToolPart),
+					input: { goal: 'Bil' }
+				} as UIMessage['parts'][number]
+			])
+		]
+		const turn = { kind: 'waiting', changes: [approval] }
+
+		expect(pendingApproval(turn, messages)).toEqual({
+			...approval,
+			input: { goal: 'Bil' }
+		})
+		expect(pendingApproval(turn)).toBe(approval as PendingApproval)
 	})
 })

@@ -12,6 +12,7 @@ export * from './reveal.js'
 export * from './screen-context.js'
 export * from './session.js'
 export * from './turn.js'
+export * from './view.js'
 export {
 	type ChatErrorCode,
 	type ChatErrorRefusal,

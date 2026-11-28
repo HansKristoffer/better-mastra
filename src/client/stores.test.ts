@@ -77,6 +77,56 @@ describe('createCardRegistry', () => {
 			)
 		).toEqual(['steps:2', 'goals', 'steps:1'])
 	})
+
+	test('says which runs of steps are working and how many steps failed', () => {
+		const parts = [
+			part('search', 'output-error'),
+			part('listGoals', 'output-available', { projection: { goals: [] } }),
+			part('search', 'output-available', {}),
+			part('unknownTool', 'input-available')
+		]
+		const summary = (options: Parameters<typeof registry.fold>[1]) =>
+			registry
+				.fold(parts, options)
+				.flatMap((item) =>
+					item.kind === 'steps' ? [[item.working, item.failed]] : []
+				)
+
+		// While the turn runs, the last run has a step running.
+		expect(summary({ busy: true })).toEqual([
+			[false, 1],
+			[true, 0]
+		])
+		// Once it has ended, the step that never ran failed.
+		expect(summary({ busy: false })).toEqual([
+			[false, 1],
+			[false, 1]
+		])
+		// Waiting for the user, it runs when they answer.
+		expect(summary({ busy: false, waiting: true })).toEqual([
+			[false, 1],
+			[false, 0]
+		])
+		// Without the turn, nothing works and a call without a result is running.
+		expect(summary(undefined)).toEqual([
+			[false, 1],
+			[false, 0]
+		])
+	})
+
+	test('keeps the run that ends the message working between two steps', () => {
+		const done = [part('search', 'output-available', {})]
+
+		expect(registry.fold(done, { busy: true })).toMatchObject([
+			{ kind: 'steps', working: false }
+		])
+		expect(registry.fold(done, { busy: true, last: true })).toMatchObject([
+			{ kind: 'steps', working: true }
+		])
+		expect(registry.fold(done, { busy: false, last: true })).toMatchObject([
+			{ kind: 'steps', working: false }
+		])
+	})
 })
 
 describe('createScreenContextStack', () => {

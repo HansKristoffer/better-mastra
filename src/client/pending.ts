@@ -35,6 +35,11 @@ export type PendingChange =
 			readonly payload: unknown
 	  }
 
+/** A waiting approval with the input its tool would run with: what an approval prompt shows. */
+export type PendingApproval = Extract<PendingChange, { kind: 'approval' }> & {
+	readonly input: unknown
+}
+
 type MessagePart = UIMessage['parts'][number]
 
 type ToolPart = Extract<MessagePart, { readonly toolCallId: string }>
@@ -222,6 +227,8 @@ function restorePart(part: ToolPart, pending: PendingChange): MessagePart[] {
 		approval: (approval) => [
 			{
 				...part,
+				// A stored call without its input gets the one the server listed.
+				input: part.input ?? approval.input,
 				state: 'approval-requested',
 				approval: { id: approval.approvalId }
 			} as MessagePart
@@ -276,17 +283,56 @@ function isPendingRunPart(
 	)
 }
 
-/** The approval the user turn waits for, the first one when several do; null when it waits for none. */
-export function pendingApproval(turn: {
-	readonly kind: string
-	readonly changes?: readonly PendingChange[]
-}): Extract<PendingChange, { kind: 'approval' }> | null {
+/**
+ * The approval the user turn waits for, the first one when several do; null
+ * when it waits for none. With `messages`, an approval the user already
+ * answered is skipped, so the next one of the step shows, and an approval
+ * without its `input` gets the input of its tool part, newest message first.
+ */
+export function pendingApproval(
+	turn: {
+		readonly kind: string
+		readonly changes?: readonly PendingChange[]
+	},
+	messages?: readonly UIMessage[]
+): PendingApproval | null {
 	if (turn.kind !== 'waiting') return null
 
+	for (const change of turn.changes ?? []) {
+		if (change.kind !== 'approval') continue
+		if (messages === undefined) return change as PendingApproval
+
+		const part = toolPartOf(messages, change.toolCallId)
+
+		// Answered: the turn still lists it until the step's answers go out.
+		if (part !== undefined && isAnsweredState(part.state)) continue
+
+		return change.input === undefined
+			? { ...change, input: part?.input }
+			: (change as PendingApproval)
+	}
+
+	return null
+}
+
+function isAnsweredState(state: ToolPart['state']): boolean {
 	return (
-		turn.changes?.find(
-			(change): change is Extract<PendingChange, { kind: 'approval' }> =>
-				change.kind === 'approval'
-		) ?? null
+		state === 'approval-responded' ||
+		state === 'output-available' ||
+		state === 'output-error' ||
+		state === 'output-denied'
 	)
+}
+
+function toolPartOf(
+	messages: readonly UIMessage[],
+	toolCallId: string
+): ToolPart | undefined {
+	for (let index = messages.length - 1; index >= 0; index -= 1) {
+		for (const part of messages[index]?.parts ?? []) {
+			if (isToolUIPart(part) && part.toolCallId === toolCallId) return part
+		}
+	}
+
+	return undefined
 }
