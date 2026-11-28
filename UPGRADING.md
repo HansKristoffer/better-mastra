@@ -16,7 +16,7 @@ Each name must appear on one line. With npm, `npm ls @mastra/core zod ai` shows 
 
 ## 0.12.0
 
-No export was removed or renamed, and no existing union requires new switch cases. Dictation moves to the Soniox model that keeps working after 2026-12-15, one eval check now catches writes it used to miss, and new helpers replace glue the apps wrote by hand: eval adapters, thread schemas and route shorthands on the server, the turn view, composer, tool status and dictation field in the chat clients, and a new `better-mastra/attachments` for files on chat messages.
+No export was removed or renamed, and no existing union requires new switch cases. Dictation moves to the Soniox model that keeps working after 2026-12-15, one eval check now catches writes it used to miss, and `createMcpRelay` sends only the fields a tool declares for an object hidden input. New helpers replace glue the apps wrote by hand: eval adapters, thread schemas and route shorthands on the server, the turn view, composer, tool status and dictation field in the chat clients, a new `better-mastra/attachments` for files on chat messages, and `better-mastra/mcp-relay/mastra` for relayed MCP tools as agent tools.
 
 ### Default behaviour changes
 
@@ -26,6 +26,9 @@ No export was removed or renamed, and no existing union requires new switch case
 
   **Check afterwards.** Run the suites that hold `noWrites` cases. A case that starts failing with `changes nothing: wrote with <tool>` was passing wrongly before: the model wrote. Fix the prompt or the case, not the check. An `isWrite` that only restated `tier !== 'read'` for server tools can shrink to the client actions that edit something, such as a page action that saves a form.
 - **A stored approval carries its tool's input.** `rebuildPendingApprovals`, and so `showStored`, gives a restored approval part without an `input` the one the server listed in `pendingChanges`, so the change the turn waits for has it too. `pendingApproval(turn, messages)` takes the messages as a new, optional second argument and fills a missing `input` from the matching tool part, newest message first. Vue's `useChatThread().pendingApproval` now does this, and is typed `PendingApproval` (an approval whose `input` is always present). Check afterwards: an app-side lookup of the approval's input (`toolInputOf`, `findPendingApproval`) can go; `pendingApproval` returns a copy, not the change object, when it filled the input.
+- **An object-valued hidden input sends only what the tool lists.** When a tool's input schema lists `properties` for a hidden input, `createMcpRelay` now sends only those properties of the object the `hiddenInputs` function returns, and drops undefined values. A nested object is cut down the same way, by its property's own schema. Before, it sent the whole object. A schema with `additionalProperties: true` (or a schema) still gets the whole object, and a value that is not an object (a string, an array) is sent as it is. Check: a relay whose `hiddenInputs` returns an object with fields the remote's schema does not list no longer sends them. If the remote needs them, it has to list them. A relay that passes no `hiddenInputs` sends exactly what it sent before.
+- **A hidden-input function gets a second argument, `{ tool }`.** This is the tool as the remote lists it, with the hidden input still in its schema. Existing one-argument functions keep working.
+- **`onUnauthorized(caller, { headers, signal })` is new and optional.** Without it, a 401 is a tool error, as before. It runs within the call's deadline: `signal` aborts once the call times out or its caller aborts, and the call stops waiting for it then.
 
 ### Worth adopting
 
@@ -231,6 +234,63 @@ What goes from the app: the metadata schemas, the strip of client metadata, the 
 - The composer sends only when `uploading()` is false, and calls `reset()` after `session.send` returned true. Closing the composer while a file uploads cancels the upload and shows no error.
 - Send one unsent upload from two threads at once: one thread gets the file, the other reads it as could not be opened. An image of a thread's message does not load on a run of another thread.
 - Attach one document to two messages of a thread: the model gets its text once, and the second reads `… again, shown above`.
+
+### Relayed tools as agent tools
+
+`relayTools(relay, options)` from `better-mastra/mcp-relay/mastra` turns a relay's tools into `defineTool` definitions. It hides the relay's `hiddenInputs` from the model. It takes the tier from `readOnlyHint` and calls the remote as `options.caller(requestContext, context)`. It returns `mcpResultText(result)`, or what `toResult` makes of the result, and throws an error result as a `ToolRefusal`, or with `remoteErrors: 'error'` as an `Error` that `maskErrors` hides. The tools are built once per relay, discovered list and options object, so define the options at module scope. With `hiddenInputs: { app }` the relay sends each tool only the `app` fields its schema lists. `mcpResultText(result, { link?, maxChars? })` from `better-mastra/mcp-relay` gives a result's text without loading Mastra.
+
+#### Wiring
+
+The caller carries what the hidden input needs, the relay hides it from the model and prunes it per tool, and `relayTools` makes the agent tools. Here a reporter service's tools take an `app` input the model must not write:
+
+```ts
+import { createMcpRelay, type McpRelay, mcpResultText } from 'better-mastra/mcp-relay'
+import { relayTools, type RelayToolsOptions } from 'better-mastra/mcp-relay/mastra'
+
+/** Who a call is for, and the `app` input the app fills for it. */
+type ReporterCaller = { user: { id: string }; app: { source: string; idempotencyKey: string; context?: unknown } }
+
+let relay: McpRelay<ReporterCaller> | undefined
+
+export function reporterRelay() {
+	relay ??= createMcpRelay<ReporterCaller>({
+		url: new URL('/mcp/reporter', REPORTER_BASE_URL),
+		prefix: 'reporter_',
+		headers: async ({ user }) => ({ Authorization: `Bearer ${(await reporterTokenFor(user)).token}` }),
+		// A refused token is minted again, once, and the call retried with fresh headers.
+		onUnauthorized: ({ user }, { headers }) => forgetReporterToken(user, headers.Authorization),
+		// Never in a listed schema; each tool gets only the `app` fields its schema lists.
+		hiddenInputs: { app: ({ app }, { tool }) => app },
+		onError: (error, event) => logger.warn('reporter relay failed', { ...event, error })
+	})
+	return relay
+}
+
+/** Defined once, at module scope: the built tools are cached per relay, discovered list and options object. */
+const reporterToolOptions: RelayToolsOptions<ReporterCaller> = {
+	caller: (requestContext) => {
+		const { user, threadId } = chatCaller.get(requestContext)
+		return { user, app: { source: 'assistant', idempotencyKey: `assistant:${threadId}` } }
+	},
+	// Optional: the default is mcpResultText(result).
+	toResult: (result) => result.structuredContent ?? mcpResultText(result, { maxChars: 6_000 })
+}
+
+export const reporterTools = () => relayTools(reporterRelay(), reporterToolOptions) // DefinedTool[] for the turn plan
+```
+
+A tool of your own MCP server that answers with another server's result can use `mcpResultText(result, { link })` alone, without Mastra.
+
+What goes from the app: code that strips the hidden input from each listed schema and filters its fields per tool, the cache of built tools, the `defineTool(createTool(…))` adapter, the block-to-text mapping of a result, a 401 re-mint loop and, for an app with its own MCP client, the discovery cache, retry and transport. An app on the MCP SDK 1.x client adds `@modelcontextprotocol/client@^2.0.0`; the relay builds on it directly, so no signal handlers are installed.
+
+#### Check afterwards
+
+- `bun pm ls --all | grep @modelcontextprotocol/client` shows one 2.x copy.
+- The agent lists the same prefixed tools, with no hidden input in their schemas, and the same tiers (`readOnlyHint` gives `read`, the rest `write` unless `tier` says otherwise).
+- Each call sends only the hidden-input fields its tool's schema lists.
+- With the cached token revoked, a call still works: one 401, one `onUnauthorized`, one retried call. A second 401 is a tool error.
+- An error result reaches the model as the remote's message (a `ToolRefusal`), also with `maskErrors`, unless `remoteErrors: 'error'` is set.
+- A result with an image or a resource reads `[image omitted]` or the resource's text; update evals that compare the exact text.
 
 ## 0.11.0
 
