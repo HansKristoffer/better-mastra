@@ -49,6 +49,10 @@
 			"types": "./dist/mcp-relay/index.d.ts",
 			"import": "./dist/mcp-relay/index.js"
 		},
+		"./mcp-relay/mastra": {
+			"types": "./dist/mcp-relay/mastra/index.d.ts",
+			"import": "./dist/mcp-relay/mastra/index.js"
+		},
 		"./evals": {
 			"types": "./dist/evals/index.d.ts",
 			"import": "./dist/evals/index.js"
