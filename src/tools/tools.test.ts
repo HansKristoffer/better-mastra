@@ -4,7 +4,7 @@ import { createTool } from '@mastra/core/tools'
 import { z } from 'zod'
 
 import { CHANGE_UNREAD_SENTENCE, tallyUndo, undoTarget } from './changes.js'
-import { buildClientActionTools } from './clientActions.js'
+import { buildClientActionTools, clientActionToolSet } from './clientActions.js'
 import {
 	deferredTool,
 	deferredToolSearch,
@@ -15,6 +15,7 @@ import {
 	defineTool,
 	TOOL_ERROR_SENTENCE,
 	ToolRefusal,
+	toToolName,
 	toToolSet
 } from './defineTool.js'
 import { markDryRun } from './dryRun.js'
@@ -602,6 +603,69 @@ describe('deferred tools', () => {
 		expect(search.toModelOutput?.({ found: [] })).toMatchObject({
 			type: 'text'
 		})
+	})
+})
+
+test('toToolName replaces every dot, in the type too', () => {
+	const name: 'budget_month_get' = toToolName('budget.month.get')
+	const plain: string = toToolName('budget.get' as string)
+
+	expect(name).toBe('budget_month_get')
+	expect(plain).toBe('budget_get')
+})
+
+describe('clientActionToolSet', () => {
+	test('should tier each page action and leave out one named like a server tool', () => {
+		const action = (name: string, requiresApproval?: boolean) => ({
+			name,
+			description: `Do ${name}`,
+			jsonSchema: {},
+			...(requiresApproval !== undefined && { requiresApproval })
+		})
+		const { tools } = toToolSet([
+			defineTool({
+				tool: {
+					id: toToolName('tasks.create'),
+					description: 'Create',
+					execute: async () => ({})
+				},
+				tier: 'write'
+			})
+		])
+
+		const set = clientActionToolSet(
+			[
+				action('navigateToPage'),
+				action('saveForm', true),
+				action('tasks_create')
+			],
+			{ serverTools: tools }
+		)
+
+		expect(Object.keys(set.clientTools)).toEqual(['navigateToPage', 'saveForm'])
+		expect(set.toolTiers).toEqual({
+			navigateToPage: 'page',
+			saveForm: 'approval'
+		})
+		expect(set.approvalTools).toEqual(['saveForm'])
+		expect(set.names).toEqual(['navigateToPage', 'saveForm'])
+	})
+
+	test('should derive one tier and approval from the last of two actions with one name', () => {
+		const set = clientActionToolSet([
+			{ name: 'saveForm', description: 'Save', jsonSchema: {} },
+			{
+				name: 'saveForm',
+				description: 'Save',
+				jsonSchema: {},
+				requiresApproval: true
+			}
+		])
+
+		expect(set.clientTools.saveForm?.requireApproval).toBe(true)
+		expect(set.toolTiers).toEqual({ saveForm: 'approval' })
+		expect(set.approvalTools).toEqual(['saveForm'])
+		expect(set.names).toEqual(['saveForm'])
 	})
 })
 

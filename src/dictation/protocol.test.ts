@@ -20,7 +20,7 @@ describe('buildSonioxStartRequest', () => {
 	test('should name the model, raw mono PCM at the delivered rate and the language hints, and never the key by default', () => {
 		const request = JSON.parse(
 			buildSonioxStartRequest({
-				model: 'stt-rt-v5',
+				model: 'stt-rt-v6',
 				audioFormat: {
 					audio_format: 'pcm_s16le',
 					sample_rate: 48_000,
@@ -31,7 +31,7 @@ describe('buildSonioxStartRequest', () => {
 		)
 
 		expect(request).toEqual({
-			model: 'stt-rt-v5',
+			model: 'stt-rt-v6',
 			audio_format: 'pcm_s16le',
 			sample_rate: 48_000,
 			num_channels: 1,
@@ -42,7 +42,7 @@ describe('buildSonioxStartRequest', () => {
 	test('should carry the key when the socket could not send it as a header', () => {
 		const request = JSON.parse(
 			buildSonioxStartRequest({
-				model: 'stt-rt-v5',
+				model: 'stt-rt-v6',
 				audioFormat: { audio_format: 'auto' },
 				languageHints: ['en'],
 				apiKey: 'temporary-key'

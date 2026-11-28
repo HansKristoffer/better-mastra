@@ -268,3 +268,52 @@ export const chatTurnBodySchema = z.object({
 })
 
 export type ChatTurnBodyInput = z.infer<typeof chatTurnBodySchema>
+
+// THREADS
+
+const threadIdSchema = z.string().min(1).max(200)
+
+/** A page of the caller's threads, for `createThreadHandlers().list`. */
+export const listThreadsInputSchema = z.object({
+	page: z.number().int().nonnegative().default(0),
+	perPage: z.number().int().positive().max(50).default(20)
+})
+
+/** One page of a thread's messages, for `createThreadHandlers().get`. */
+export const getThreadInputSchema = z.object({
+	threadId: threadIdSchema,
+	/** `nextCursor` of the newer page, for the page before it. */
+	cursor: z.iso.datetime().optional()
+})
+
+export const deleteThreadInputSchema = z.object({ threadId: threadIdSchema })
+
+/**
+ * A `ThreadSummary` on the wire: dates as ISO strings, no title as null.
+ * Extend it to fall back to a title of your own.
+ */
+export const threadSummarySchema = z.object({
+	id: z.string(),
+	title: z.string().nullable(),
+	createdAt: z.iso.datetime(),
+	updatedAt: z.iso.datetime()
+})
+
+/** A change waiting in a thread, as `createThreadHandlers().get` returns it (`PendingChange`). */
+export const pendingChangeSchema = z.discriminatedUnion('kind', [
+	z.object({
+		kind: z.literal('approval'),
+		runId: z.string(),
+		toolCallId: z.string(),
+		toolName: z.string(),
+		approvalId: z.string(),
+		input: z.unknown().optional()
+	}),
+	z.object({
+		kind: z.literal('suspended'),
+		runId: z.string(),
+		toolCallId: z.string(),
+		toolName: z.string(),
+		payload: z.unknown()
+	})
+])

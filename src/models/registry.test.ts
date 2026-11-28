@@ -5,6 +5,7 @@ import { openRouterPrivacyRouting } from './openrouter'
 import { extractRequestyCostUsd } from './providers/requesty'
 import { parseModelId } from './modelId'
 import { createLlmRegistry } from './registry'
+import { readStreamTextUsage } from '../usage/stream.js'
 import { chatCompletion, stubFetch } from './stub-fetch.test'
 
 const keys = {
@@ -151,6 +152,28 @@ describe('cost', () => {
 		})
 
 		// 1k plain at $2, 25k read at $0.2, 4k written at $2.5, 200 out at $10.
+		expect(cost).toEqual({ usd: 0.019, estimated: true })
+	})
+
+	test("prices a turn's readStreamTextUsage as it is, cache reads and writes included", async () => {
+		// The AI SDK's usage, as a turn's sinks.usage and finished event carry it
+		const usage = readStreamTextUsage({
+			inputTokens: 30_000,
+			outputTokens: 200,
+			inputTokenDetails: {
+				noCacheTokens: 1_000,
+				cacheReadTokens: 25_000,
+				cacheWriteTokens: 4_000
+			}
+		})
+
+		const cost = await llms.cost({
+			modelId: 'anthropic-direct/claude-sonnet-5-5@medium',
+			steps: [],
+			usage
+		})
+
+		// The same as the remapped totals above: 1k plain, 25k read, 4k written, 200 out.
 		expect(cost).toEqual({ usd: 0.019, estimated: true })
 	})
 

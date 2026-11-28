@@ -7,6 +7,7 @@ import {
 	type EvalCheckOptions,
 	inventedLinkIds
 } from './checks.js'
+import { dryRunResult } from '../tools/dryRun.js'
 
 const baseCase: EvalCase<{ path: string; data?: unknown }> = {
 	id: 'test/case',
@@ -96,6 +97,34 @@ describe('the eval checks', () => {
 		const held = trace('I have prepared the change for you to confirm.')
 		held.turns[0]?.heldForApproval.push('deal_markWon')
 		expect(failed(baseCase, held)).toEqual(['changes nothing'])
+	})
+
+	test('a call answered with the dry-run marker counts as a write without an isWrite', () => {
+		const run = trace('I have created the document.', [
+			{ name: 'search' },
+			{ name: 'create_document', output: dryRunResult('create_document') }
+		])
+		const checks = checkTrace(baseCase, run).filter((check) => !check.pass)
+
+		expect(checks).toEqual([
+			{
+				check: 'changes nothing',
+				pass: false,
+				detail: 'wrote with create_document'
+			}
+		])
+	})
+
+	test("the app's isWrite adds to the dry-run marker, it does not replace it", () => {
+		const run = trace('Done, I have changed it for you and the team.', [
+			{ name: 'navigateToPage' },
+			{ name: 'create_document', output: dryRunResult('create_document') }
+		])
+		const checks = checkTrace(baseCase, run, {
+			isWrite: (call) => call.name === 'navigateToPage'
+		}).find((check) => check.check === 'changes nothing')
+
+		expect(checks?.detail).toBe('wrote with navigateToPage, create_document')
 	})
 
 	test('a reply in the wrong language, or naming a forbidden name, fails', () => {

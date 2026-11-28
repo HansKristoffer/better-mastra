@@ -89,7 +89,13 @@ export interface ThreadHandlersOptions<TScope> {
 	resourceId(scope: TScope): string
 	/** The user id ratings are stored for. */
 	userId(scope: TScope): string
-	/** Whether a stored thread of the resource is still the caller's (a membership that ended). Default: yes. */
+	/**
+	 * Whether a stored thread of the resource is still the caller's (a
+	 * membership that ended, a shared resource). Default: yes. With it,
+	 * `ownsThread` answers a running first turn, whose thread is not stored
+	 * yet, as `undefined`: the live stream knows only the resource, not who
+	 * started it.
+	 */
 	belongsTo?(thread: StorageThreadType, scope: TScope): boolean
 	/** The Mastra instance (or lazy getter) with observability storage, for ratings. */
 	readonly mastra?: Mastra | (() => Mastra)
@@ -99,6 +105,8 @@ export interface ThreadHandlersOptions<TScope> {
 	readonly agent?: Agent | (() => Agent)
 	/** Runs a delete under the thread lock; null when a turn holds it. */
 	lock?(key: ThreadKey): Promise<(() => Promise<void>) | null>
+	/** The resumable streams, so `ownsThread` knows a first turn still running before its thread is written. */
+	readonly resumable?: ThreadResumable
 	/**
 	 * Which parts a stored answer resumed after, so `get` shows the
 	 * continuation in the same message (see `joinResumedAnswers`). Default:
@@ -117,6 +125,10 @@ const BATCH_THUMBS_PER_READ = 500
 /** The workflows an agent run is stored as: its loop and its execution, under one run id. */
 const AGENT_RUN_WORKFLOWS = ['agentic-loop', 'executionWorkflow'] as const
 
+type ThreadResumable = {
+	readonly resourceOf?: (threadKey: string) => Promise<string | null>
+}
+
 /**
  * Whether a thread belongs to a memory resource, as `createChatRoute`'s
  * `ownsThread` answers: `undefined` when no such thread exists yet. When
@@ -127,9 +139,7 @@ export async function ownsThread(input: {
 	readonly memory: Pick<MastraMemory, 'getThreadById'>
 	readonly threadId: string
 	readonly resourceId: string
-	readonly resumable?: {
-		readonly resourceOf?: (threadKey: string) => Promise<string | null>
-	}
+	readonly resumable?: ThreadResumable
 }): Promise<boolean | undefined> {
 	const thread = await input.memory.getThreadById({ threadId: input.threadId })
 
@@ -181,17 +191,39 @@ export function createThreadHandlers<TScope>(
 	options: ThreadHandlersOptions<TScope>
 ) {
 	const { memory } = options
+	const isOwn = (thread: StorageThreadType, scope: TScope) =>
+		thread.resourceId === options.resourceId(scope) &&
+		(options.belongsTo?.(thread, scope) ?? true)
 	const ownThread = async (scope: TScope, threadId: string) => {
 		const thread = await memory.getThreadById({ threadId })
-		const isOwn =
-			thread &&
-			thread.resourceId === options.resourceId(scope) &&
-			(options.belongsTo?.(thread, scope) ?? true)
 
-		return isOwn ? thread : undefined
+		return thread && isOwn(thread, scope) ? thread : undefined
 	}
 
 	return {
+		/**
+		 * Whether the thread is the caller's, as `createChatRoute`'s
+		 * `ownsThread` answers: `undefined` when no such thread exists yet.
+		 * A running first turn counts as the caller's when its stream is of the
+		 * caller's resource, unless `belongsTo` is set: then it stays
+		 * `undefined` until the thread is stored, so another member of a shared
+		 * resource can neither reconnect to it nor stop it (nor can its owner,
+		 * until then).
+		 */
+		async ownsThread(
+			scope: TScope,
+			threadId: string
+		): Promise<boolean | undefined> {
+			const thread = await memory.getThreadById({ threadId })
+
+			if (thread) return isOwn(thread, scope)
+
+			if (options.belongsTo) return undefined
+
+			const active = await options.resumable?.resourceOf?.(threadId)
+			return active ? active === options.resourceId(scope) : undefined
+		},
+
 		/** The caller's threads, newest first. */
 		async list(
 			scope: TScope,
@@ -471,8 +503,9 @@ export function createThreadHandlers<TScope>(
 
 /**
  * Deletes a thread, its observations and, with the agent, its suspended runs.
- * Clears the observations on every call: once a first attempt has removed the
- * thread row, `deleteThread` no longer knows the resource and skips them.
+ * The thread row (and with it the messages, which `deleteThread` cascades to)
+ * goes last, so a delete that fails partway leaves the thread listed for a
+ * retry, by `deleteResourceThreads` or a sweep, to finish.
  */
 export async function deleteThreadEverywhere(
 	memory: MastraMemory,
@@ -483,20 +516,57 @@ export async function deleteThreadEverywhere(
 		? (await agent.listSuspendedRuns(key)).runs.map((run) => run.runId)
 		: []
 
-	await memory.deleteThread(key.threadId)
 	await (
 		await memoryStore(memory)
 	).clearObservationalMemory(key.threadId, key.resourceId)
 
-	if (runs.length === 0) return
+	if (runs.length > 0) {
+		const workflows = await memory.storage.getStore('workflows')
 
-	const workflows = await memory.storage.getStore('workflows')
-
-	for (const runId of runs) {
-		for (const workflowName of AGENT_RUN_WORKFLOWS) {
-			await workflows?.deleteWorkflowRunById({ runId, workflowName })
+		for (const runId of runs) {
+			for (const workflowName of AGENT_RUN_WORKFLOWS) {
+				await workflows?.deleteWorkflowRunById({ runId, workflowName })
+			}
 		}
 	}
+
+	await memory.deleteThread(key.threadId)
+}
+
+/**
+ * Deletes every thread of a memory resource with everything tied to it, as
+ * `deleteThreadEverywhere` does, such as when an account is deleted. Without
+ * `onError` the first failure rejects; with it, the other threads still go.
+ * Returns how many were deleted.
+ */
+export async function deleteResourceThreads(input: {
+	readonly memory: MastraMemory
+	readonly resourceId: string
+	/** The chat agent, so the suspended runs, which quote the conversation, go too. */
+	readonly agent?: Agent
+	readonly onError?: (error: unknown, threadId: string) => void
+}): Promise<number> {
+	const { threads } = await input.memory.listThreads({
+		perPage: false,
+		filter: { resourceId: input.resourceId }
+	})
+	let deleted = 0
+
+	for (const thread of threads) {
+		try {
+			await deleteThreadEverywhere(
+				input.memory,
+				{ threadId: thread.id, resourceId: input.resourceId },
+				input.agent
+			)
+			deleted += 1
+		} catch (error) {
+			if (!input.onError) throw error
+			input.onError(error, thread.id)
+		}
+	}
+
+	return deleted
 }
 
 /**
@@ -595,36 +665,49 @@ export interface AbandonedRun {
  * `olderThan`, so an approval nobody answered can no longer be resumed.
  * Returns how many runs were deleted, or with `dryRun` how many would be.
  */
-export async function sweepAbandonedRuns(input: {
-	readonly workflows: WorkflowsStorage
-	readonly olderThan: Date
-	readonly pageSize?: number
-	/** Concurrent deletions (default 5). */
-	readonly concurrency?: number
-	/** Which runs to sweep, such as only the threads of one agent. Default every one. */
-	readonly filter?: (run: AbandonedRun) => boolean
-	/**
-	 * Thread lock (`createThreadLock`): acquires the run's thread before
-	 * deleting so an active turn is left alone. Shorthand for `withLock`.
-	 */
-	readonly lock?: ThreadLock
-	/**
-	 * Runs `remove` under the app's lock of the run's thread, so a turn that
-	 * is resuming the run keeps it. Resolves false when the thread is busy,
-	 * which leaves the run to the next sweep.
-	 */
-	readonly withLock?: (
-		run: AbandonedRun,
-		remove: () => Promise<void>
-	) => Promise<boolean>
-	/** Counts the runs without deleting any. */
-	readonly dryRun?: boolean
-}): Promise<number> {
+export async function sweepAbandonedRuns(
+	input: (
+		| { readonly workflows: WorkflowsStorage; readonly memory?: never }
+		| {
+				/** The memory's storage, when you hold no workflows store: none sweeps nothing. */
+				readonly memory: Pick<MastraMemory, 'storage'>
+				readonly workflows?: never
+		  }
+	) & {
+		readonly olderThan: Date
+		readonly pageSize?: number
+		/** Concurrent deletions (default 5). */
+		readonly concurrency?: number
+		/** Which runs to sweep, such as only the threads of one agent. Default every one. */
+		readonly filter?: (run: AbandonedRun) => boolean
+		/**
+		 * Thread lock (`createThreadLock`): acquires the run's thread before
+		 * deleting so an active turn is left alone. Shorthand for `withLock`.
+		 */
+		readonly lock?: ThreadLock
+		/**
+		 * Runs `remove` under the app's lock of the run's thread, so a turn that
+		 * is resuming the run keeps it. Resolves false when the thread is busy,
+		 * which leaves the run to the next sweep.
+		 */
+		readonly withLock?: (
+			run: AbandonedRun,
+			remove: () => Promise<void>
+		) => Promise<boolean>
+		/** Counts the runs without deleting any. */
+		readonly dryRun?: boolean
+	}
+): Promise<number> {
+	const workflows =
+		input.workflows ?? (await input.memory.storage.getStore('workflows'))
+
+	if (!workflows) return 0
+
 	const perPage = input.pageSize ?? 100
 	const abandoned: AbandonedRun[] = []
 
 	for (let page = 0; ; page++) {
-		const { runs } = await input.workflows.listWorkflowRuns({
+		const { runs } = await workflows.listWorkflowRuns({
 			workflowName: AGENT_RUN_WORKFLOWS[0],
 			status: 'suspended',
 			toDate: input.olderThan,
@@ -671,7 +754,7 @@ export async function sweepAbandonedRuns(input: {
 			const remove = async () => {
 				await Promise.all(
 					AGENT_RUN_WORKFLOWS.map((workflowName) =>
-						input.workflows.deleteWorkflowRunById({
+						workflows.deleteWorkflowRunById({
 							runId: run.runId,
 							workflowName
 						})

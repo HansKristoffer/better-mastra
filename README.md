@@ -21,7 +21,7 @@ ESM only, Node 20+ or Bun. Every peer is optional and loaded only by the subpath
 | `better-mastra/models` | Model registry (`route/model@effort` ids), prompt caching, OpenRouter batching, pricing | `ai`, `@ai-sdk/provider`, a provider SDK per route |
 | `better-mastra/openrouter` | One OpenRouter route, synchronous, for building models at import time | `@openrouter/ai-sdk-provider` |
 | `better-mastra/turn` | `runChatTurn`, the chat agent, request context, reply suggestions, thread handlers | `@mastra/core`, `@mastra/memory`, `@mastra/ai-sdk`, `ai`, `zod` |
-| `better-mastra/protocol` | The wire contract: part names, refusal codes, outcomes, `chatTurnBodySchema` | `zod` (`ai` types only); safe in a browser |
+| `better-mastra/protocol` | The wire contract: part names, refusal codes, outcomes, `chatTurnBodySchema`, the thread schemas | `zod` (`ai` types only); safe in a browser |
 | `better-mastra/hono` | The chat route (`POST`, stream, stop) and a local Mastra Studio mount | `hono` (Studio: `@mastra/hono`) |
 | `better-mastra/resumable` | Turns that keep running past a disconnect, reconnectable across replicas; a thread lock | a Redis client, or none |
 | `better-mastra/tools` | `defineTool`: a tool plus its tier, card and hidden inputs; deferred tools; dry runs | `@mastra/core`, `zod` |
@@ -100,6 +100,8 @@ const bodySchema = chatTurnBodySchema
 parseBody: (json) => parseChatTurnBody(bodySchema, json) // undefined answers 400
 ```
 
+`createChatRoute({ bodySchema })` is the same as that `parseBody`.
+
 `defineChatErrors` gives an app its own refusal codes beside the built-in ones:
 
 ```ts
@@ -157,6 +159,8 @@ llms.resolveMastraLlm('google/gemini-3.5-flash') // typed for a Mastra agent
 await llms.cost({ modelId, steps, usage }) // reported by the route, or estimated from pricing
 ```
 
+`usage` takes a turn's `readStreamTextUsage(event.totalUsage)` as it is, cache reads (`cacheReadTokens`) and writes included, so `llms.cost({ modelId, steps: event.steps, usage: readStreamTextUsage(event.totalUsage) })` needs no remapping.
+
 A route without a key is not loaded, nor is its SDK, so missing optional peers never break startup. Built-in routes: `openrouter`, `anthropic-direct`, `openai-direct`, `requesty`, `inception`, `vertex-eu`; add or replace routes with `routes`. Keep the full id in config and metrics; only the SDK sees the provider's id. `parseModelId(id, { routes })` reads an id the same way without loading the registry or its keys.
 
 A model missing from the pricing table costs `null` on a route that does not report its own spend (Vertex, Inception, the direct APIs); pass `pricing` for the models you use.
@@ -168,8 +172,9 @@ Also here: `withLlmMode('batch')` to send background work through OpenRouter's B
 - **`createChatAgent`**: a Mastra agent whose instructions, model, tools and options come from the turn plan `prepare` returns, so "what does the model get" has one answer. Turn and first-chunk timeouts, a tool-call budget, retries on provider failure, and `stopAfterTools` to end a run after a question card or a handoff.
 - **`runChatTurn`**: one chat request after authentication (see the quick start).
 - **`defineRequestContext(schema)`**: typed request context values; `defineRequestContextHolder` for values that must never be serialized into a snapshot or span.
-- **`createThreadHandlers`**: list, read and delete the caller's threads, and rate answers. `ownsThread({ memory, threadId, resourceId })` is the check `createChatRoute` needs with `resumable`.
-- **`sweepOldThreads`** and **`sweepAbandonedRuns`**: nothing runs them for you. Without a scheduled job of yours, old threads (with the customer text they quote) and suspended approvals stay in the `mastra` schema for good.
+- **`createThreadHandlers`**: list, read and delete the caller's threads, and rate answers. Its `ownsThread(scope, threadId)` is the check `createChatRoute` needs with `resumable`, from the `resourceId(scope)` it already has; pass the handlers `resumable` so a first turn still running counts too. With `belongsTo`, that running first turn answers `undefined` until its thread is stored, since the stream knows only the resource and not which member started it. Without the handlers, `ownsThread({ memory, threadId, resourceId, resumable })` answers the same. Their inputs and outputs on the wire are zod schemas in `better-mastra/protocol`: `listThreadsInputSchema`, `getThreadInputSchema`, `deleteThreadInputSchema`, `threadSummarySchema` (ISO dates, no title as null) and `pendingChangeSchema`. Narrow the thread id to yours with `.extend({ threadId: z.uuid() })`.
+- **`sweepOldThreads`** and **`sweepAbandonedRuns`**: nothing runs them for you. Without a scheduled job of yours, old threads (with the customer text they quote) and suspended approvals stay in the `mastra` schema for good. `sweepAbandonedRuns` takes the `workflows` store or the `memory` it is read from, and `lock: threadLock` to leave a run a turn is resuming.
+- **`deleteResourceThreads({ memory, resourceId, agent })`**: deletes all of a user's threads when the account goes, each with `deleteThreadEverywhere`. A plain `memory.deleteThread` leaves the suspended runs behind, and they quote the conversation. Returns how many it deleted; with `onError` one failing thread does not stop the rest. The thread row goes last, so a thread whose delete failed partway is still listed, and running it again finishes it.
 - **`createReplySuggestionsAgent`**: short replies offered after an answer. They stream after the answer's `finish`, so the answer never waits for them: the chat session ends its turn when the answer is complete and takes the replies as they arrive. `replySuggestions: { holdFinish: true }` keeps the `finish` until they are in, for a client that stops reading there. Pass `providerOptions` (as `resolveLlm()` returns them) to set the reasoning effort: a model left at its provider's default can think for longer than the replies are worth.
 - **`defineModelArms`**: model experiments by thread: a thread keeps its arm for life.
 
@@ -224,6 +229,17 @@ export const tools = [
 ]
 
 const { tools: toolset, toolTiers } = toToolSet(tools) // for the turn plan
+```
+
+Tiers are `read` (runs at once, in an eval too), `write` (runs at once, dry in an eval) and `approval` (waits for the user), or your own; every tier but `read` runs dry in an eval. `toToolName('tasks.create')` gives `tasks_create`, typed as that literal, for an id from a dotted procedure name.
+
+The page actions the client sends join the same plan through `clientActionToolSet`. It gives each one a tier, `approval` when it asks the user to confirm and `page` otherwise, and leaves out an action named like a server tool, so the page never decides what a server tool does:
+
+```ts
+const page = clientActionToolSet(body.clientTools ?? [], { serverTools: toolset })
+
+plan: { tools: toolset, clientTools: page.clientTools, toolTiers: { ...toolTiers, ...page.toolTiers } }
+page.approvalTools // the actions the panel asks to confirm; page.names lists them all
 ```
 
 `better-mastra-tool-manifest src/tools.ts src/generated/tool-manifest.ts` writes the client's manifest from the same definitions; `--name` names the export, `--type Manifest:./types` annotates it with your type, and `--check` (for CI) fails when the file is out of date. On the client, `createToolRefresh(toolManifest, { tasks: refetchTasks })` is an `onToolResult` that refetches what each tool `invalidates`, typed so a namespace without a refetch fails the typecheck.
@@ -352,8 +368,8 @@ const resumable = createResumableStreams({
 })
 
 app.route('/', createChatRoute({
-	path: '/chat', auth, parseBody, runTurn, resumable,
-	ownsThread: (threadId, auth) => ownsThread({ memory, threadId, resourceId: `user:${auth.id}` })
+	path: '/chat', auth, bodySchema, runTurn, resumable,
+	ownsThread: (threadId, auth) => threads.ownsThread(scopeOf(auth), threadId) // createThreadHandlers({ resumable, … })
 }))
 
 // shutdown: new turns get 503 { status: 'draining' }, which the client retries; active ones get drainTimeoutMs (90 s)
@@ -536,6 +552,34 @@ bunx --bun better-mastra-evals --suite smoke --model google/gemini-3.5-flash --m
 ```
 
 Several `--model` flags print a model comparison; `--compare` diffs against a saved report.
+
+`runEvalCase` runs one case through an app that already serves `runChatTurn`, with no adapters of your own:
+
+```ts
+run: (testCase, { modelId }) =>
+	runEvalCase({
+		case: testCase,
+		modelId,
+		cost: llms.cost, // the registry's, as it is
+		cleanup: memory, // deletes the thread; a delete that fails is left to the retention sweep
+		runTurn: ({ threadId, messages, abortSignal, reportUsage }) =>
+			runChatTurn(request, { ...deps, sinks: { usage: (event) => reportUsage(toEvalUsage(event)) } })
+		// a `ChatTurnResult` as it is: a refusal fails the turn with its code
+	})
+```
+
+`toEvalUsage` names no model, so each report is priced as the model under evaluation even when the plan still names the production one.
+
+`caseJudge(judge, { buckets })` turns a `defineJudge` judge into the config's `judge`. It tells the judge what a good answer does, from the case's bucket sentence, its expected tools (`expect.tools`, `expect.anyTool`) and its `expect.expectations`. `caseTask(testCase, { buckets })` builds the same sentence for a judge you call yourself:
+
+```ts
+judge: caseJudge(judge, {
+	buckets: { answer: 'Answers from what the tools hold, changing nothing.', act: 'Carries out the request.' },
+	context: (testCase) => ({ organizationId: personas[testCase.persona].organizationId }) // what `generate` gets
+})
+```
+
+`checkTrace` (the default `check`) counts a call as a write for `expect: { noWrites: true }` when it was held for approval or answered with the dry-run marker, which every tool that is not tier `read` returns in an eval run. Pass `isWrite` for the client actions that edit something; it adds to those, it does not replace them.
 
 For Mastra's own `runEvals` and dataset experiments:
 

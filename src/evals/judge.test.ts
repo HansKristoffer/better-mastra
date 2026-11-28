@@ -5,7 +5,11 @@ import {
 } from '@mastra/evals/scorers/utils'
 import { simulateReadableStream } from 'ai'
 import { MockLanguageModelV4 } from 'ai/test'
+import type { EvalCase, EvalTrace } from './case.js'
+import { defineEvalConfig } from './config.js'
 import {
+	caseJudge,
+	caseTask,
 	defaultJudgeSystem,
 	defineJudge,
 	judgeTurnOfRun,
@@ -240,4 +244,95 @@ test('judgeTurnOfRun includes failed and waiting tool calls alongside successful
 			errorText: null
 		}
 	])
+})
+
+describe('a case judge', () => {
+	type Case = EvalCase<{ path: string }, 'owner' | 'staff', 'answer' | 'act'>
+	const buckets = {
+		answer: 'Answers from what the tools hold, changing nothing.',
+		act: 'Carries out the request.'
+	}
+	const testCase: Case = {
+		id: 'docs/create',
+		suites: ['smoke'],
+		bucket: 'act',
+		persona: 'staff',
+		language: 'en',
+		page: { path: '/docs' },
+		turns: ['Write it down'],
+		expect: {
+			tools: ['docs.create'],
+			anyTool: ['docs.search', 'docs.get'],
+			expectations: ['Names the document it created.']
+		}
+	}
+	const trace: EvalTrace = {
+		caseId: testCase.id,
+		modelId: 'test',
+		instructionFacts: { plan: 'pro' },
+		turns: []
+	}
+
+	test('describes the task from the bucket, the expected tools and the expectations', () => {
+		expect(
+			caseTask(testCase, {
+				buckets,
+				toolName: (name) => name.replaceAll('.', '_')
+			})
+		).toBe(
+			'Carries out the request. Expected tools: docs_create. Expected one of these tools: docs_search, docs_get. Names the document it created.'
+		)
+		expect(
+			caseTask({ ...testCase, bucket: 'answer', expect: {} }, { buckets })
+		).toBe('Answers from what the tools hold, changing nothing.')
+	})
+
+	test("judges a run with the case's page, the trace's facts, the task and the case's context", async () => {
+		const seen: { prompt: string; persona: string }[] = []
+		const judge = defineJudge({
+			version: 'test-v1',
+			system: 'Judge.',
+			generate: async (request, context: { readonly persona: string }) => {
+				seen.push({ prompt: request.prompt, persona: context.persona })
+				return verdict
+			}
+		})
+		const config = defineEvalConfig<Case>({
+			cases: [testCase],
+			defaultModel: 'test',
+			promptVersion: '1',
+			run: async () => trace,
+			// The case type reaches `context` from the config.
+			judge: caseJudge(judge, {
+				buckets,
+				context: (judged) => {
+					const persona: 'owner' | 'staff' = judged.persona
+					return { persona }
+				}
+			})
+		})
+
+		await config.judge?.judge(testCase, trace)
+
+		expect(config.judge?.version).toBe('test-v1')
+		expect(seen).toEqual([
+			{
+				prompt: expect.stringContaining(
+					'What a good answer does: Carries out the request. Expected tools: docs.create.'
+				),
+				persona: 'staff'
+			}
+		])
+		expect(seen[0]?.prompt).toContain('Page: {"path":"/docs"}')
+		expect(seen[0]?.prompt).toContain('"plan":"pro"')
+		// @ts-expect-error A judge that needs a context needs `context`.
+		caseJudge<Case, { readonly persona: string }>(judge, { buckets })
+		const anyJudge = defineJudge({
+			version: '1',
+			system: '',
+			generate: async () => verdict
+		})
+		// @ts-expect-error Every bucket needs its sentence.
+		caseJudge<Case>(anyJudge, { buckets: { act: '' } })
+	})
 })

@@ -1,5 +1,6 @@
 import { getUniqueValues, sortBy, stableStringify, sumBy } from 'hanzio'
 
+import { isDryRunResult } from '../tools/dryRun.js'
 import {
 	caseTurn,
 	type EvalCase,
@@ -107,7 +108,12 @@ export function inventedLinkIds(
 export type EvalCheckOptions = {
 	/** Normalizes a case's tool name to the called name (dotted to wire names). */
 	toolName?: (name: string) => string
-	/** Whether a call changes something; by default nothing counts as a write but held approvals. */
+	/**
+	 * Whether a call changes something, besides the calls that always count: a
+	 * call whose output is the dry-run marker (`dryRunResult`, which every tool
+	 * that is not tier `read` returns in an eval run) and a held approval. Add
+	 * the client actions that edit something here.
+	 */
 	isWrite?: (call: EvalToolCall) => boolean
 	/** Client actions are checked for repeats with the same input; server tools may repeat. */
 	isClientAction?: (name: string) => boolean
@@ -153,7 +159,10 @@ export function expectationChecks(
 	if (expect.noWrites) {
 		const writes = [
 			...calls
-				.filter(options.isWrite ?? (() => false))
+				.filter(
+					(call) =>
+						isDryRunResult(call.output) || options.isWrite?.(call) === true
+				)
 				.map((call) => call.name),
 			...turns.flatMap((turn) => turn.heldForApproval)
 		]

@@ -69,6 +69,48 @@ export function buildClientActionTools(
 }
 
 /**
+ * The page actions as the turn plan's `clientTools`, with each one's tier
+ * (`approval` when it asks the user to confirm, else `page`) and the names
+ * that wait for approval. An action named like one of `serverTools` is left
+ * out: the server never lets the page decide what one of its tools does.
+ * Of two actions with one name the last one counts, as in
+ * `buildClientActionTools`.
+ */
+export function clientActionToolSet(
+	definitions: readonly ClientToolDef[],
+	options: { readonly serverTools?: Readonly<Record<string, unknown>> } = {}
+): {
+	readonly clientTools: Record<string, ReturnType<typeof createTool>>
+	readonly toolTiers: Record<string, 'approval' | 'page'>
+	readonly approvalTools: string[]
+	readonly names: string[]
+} {
+	const serverTools = options.serverTools ?? {}
+	const actions = Object.values(
+		keyBy(
+			definitions.filter(
+				(definition) => !Object.hasOwn(serverTools, definition.name)
+			),
+			'name'
+		)
+	)
+
+	return {
+		clientTools: buildClientActionTools(actions),
+		toolTiers: Object.fromEntries(
+			actions.map((action) => [
+				action.name,
+				action.requiresApproval ? 'approval' : 'page'
+			])
+		),
+		approvalTools: actions
+			.filter((action) => action.requiresApproval)
+			.map((action) => action.name),
+		names: actions.map((action) => action.name)
+	}
+}
+
+/**
  * One fixed client tool (`run_page_action`) whose schema never changes across
  * pages, so navigating pages keeps the prompt cache warm. Pair with
  * `formatClientActionsSignal(clientActions)` in `plan.signal`, and enable

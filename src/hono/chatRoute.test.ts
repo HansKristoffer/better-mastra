@@ -1,6 +1,9 @@
 import { describe, expect, test } from 'bun:test'
 import type { UIMessageChunk } from 'ai'
-import { Hono } from 'hono'
+import { type Context, Hono } from 'hono'
+import { z } from 'zod'
+
+import { chatTurnBodySchema } from '../protocol/index.js'
 
 import type { ChatTurnRequest } from '../turn/runChatTurn.js'
 import { refused } from '../turn/runChatTurn.js'
@@ -86,6 +89,85 @@ describe('createChatRoute', () => {
 		expect(response.headers.get('content-type')).toContain('text/event-stream')
 		expect(await response.text()).toContain('"type":"finish"')
 		expect(seen[0]?.signal).toBe(request.signal)
+	})
+
+	test('should parse the body with bodySchema, checking every message', async () => {
+		const locales: string[] = []
+		const app = new Hono().route(
+			'/',
+			createChatRoute({
+				path: '/chat',
+				auth: async (c) => c.req.header('authorization') ?? null,
+				bodySchema: chatTurnBodySchema.extend({ locale: z.enum(['da', 'en']) }),
+				runTurn: async (request) => {
+					locales.push(request.body.locale)
+					return { kind: 'stream', threadKey: THREAD, stream: answer() }
+				}
+			})
+		)
+		const body = { threadId: 't1', messages: [MESSAGE] }
+
+		expect((await app.request(post({ ...body, locale: 'da' }))).status).toBe(
+			200
+		)
+		expect((await app.request(post({ ...body, locale: 'de' }))).status).toBe(
+			400
+		)
+		expect(
+			(
+				await app.request(
+					post({
+						...body,
+						locale: 'da',
+						messages: [{ ...MESSAGE, parts: [{ type: 'text' }] }]
+					})
+				)
+			).status
+		).toBe(400)
+		expect(locales).toEqual(['da'])
+	})
+
+	test("should call the app's parseBody as a method of its options", async () => {
+		// Given options whose parseBody reads another of their fields
+		const options = {
+			path: '/chat',
+			auth: async (c: Context) => c.req.header('authorization') ?? null,
+			minMessages: 1,
+			parseBody(json: unknown): ChatTurnBody | undefined {
+				const body = json as ChatTurnBody
+				return body.messages.length >= this.minMessages ? body : undefined
+			},
+			runTurn: async () =>
+				({ kind: 'stream', threadKey: THREAD, stream: answer() }) as const
+		}
+		const app = new Hono().route(
+			'/',
+			createChatRoute<string, ChatTurnBody>(options)
+		)
+
+		// When a turn is posted, then the route keeps parseBody's receiver
+		expect((await app.request(post({ messages: [MESSAGE] }))).status).toBe(200)
+		expect((await app.request(post({ messages: [] }))).status).toBe(400)
+	})
+
+	test("should take an app's options interface that extends ChatRouteOptions", async () => {
+		interface AppRouteOptions extends ChatRouteOptions<string, ChatTurnBody> {
+			readonly name: string
+		}
+		const options: AppRouteOptions = {
+			name: 'chat',
+			path: '/chat',
+			auth: async (c) => c.req.header('authorization') ?? null,
+			parseBody: (json) => json as ChatTurnBody,
+			runTurn: async () => ({
+				kind: 'stream',
+				threadKey: THREAD,
+				stream: answer()
+			})
+		}
+		const app = new Hono().route('/', createChatRoute(options))
+
+		expect((await app.request(post({ messages: [MESSAGE] }))).status).toBe(200)
 	})
 
 	test('should turn a new turn away while the resumable registry drains, without running it', async () => {

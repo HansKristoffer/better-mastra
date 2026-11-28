@@ -7,6 +7,7 @@ import { InMemoryStore } from '@mastra/core/storage'
 import {
 	type AnswerRating,
 	createThreadHandlers,
+	deleteResourceThreads,
 	ownsThread,
 	sweepAbandonedRuns,
 	sweepOldThreads
@@ -209,6 +210,48 @@ describe('createThreadHandlers', () => {
 		)
 	})
 
+	test("should answer the route's ownsThread from the scope, a running first turn included", async () => {
+		const harness = createHarness()
+		await readTurn(await harness.run({ messages: [userMessage('Hej')] }))
+		const threads = createThreadHandlers<Scope>({
+			memory: harness.memory,
+			resourceId: (scope) => `${scope.organizationId}:${scope.userId}`,
+			userId: (scope) => scope.userId,
+			resumable: {
+				resourceOf: async (threadId) =>
+					threadId === 'running' ? 'org-1:user-1' : null
+			}
+		})
+		const { threadId } = harness.threadKey
+
+		expect(await threads.ownsThread(SCOPE, threadId)).toBe(true)
+		expect(await threads.ownsThread(STRANGER, threadId)).toBe(false)
+		expect(await threads.ownsThread(SCOPE, 'running')).toBe(true)
+		expect(await threads.ownsThread(STRANGER, 'running')).toBe(false)
+		expect(await threads.ownsThread(SCOPE, 'never-sent')).toBeUndefined()
+	})
+
+	test('should not hand a running first turn of a shared resource to another member when belongsTo is set', async () => {
+		// Given a resource shared by an organization, a belongsTo that checks the
+		// thread's author, and a first turn still running before its thread is stored
+		const harness = createHarness()
+		const threads = createThreadHandlers<Scope>({
+			memory: harness.memory,
+			resourceId: (scope) => scope.organizationId,
+			userId: (scope) => scope.userId,
+			belongsTo: (thread, scope) => thread.metadata?.userId === scope.userId,
+			resumable: {
+				resourceOf: async (threadId) =>
+					threadId === 'running' ? 'org-1' : null
+			}
+		})
+
+		// When another member of the organization asks for it
+		// Then it is not theirs to reconnect to or stop
+		expect(await threads.ownsThread(STRANGER, 'running')).toBeUndefined()
+		expect(await threads.ownsThread(SCOPE, 'running')).toBeUndefined()
+	})
+
 	test('should not rate a message that is not an answer in the thread', async () => {
 		const harness = createHarness()
 		await readTurn(await harness.run({ messages: [userMessage('Hej')] }))
@@ -280,6 +323,99 @@ describe('ownsThread', () => {
 		expect(
 			await ownsThread({ memory, threadId: 'never-sent', resourceId })
 		).toBeUndefined()
+	})
+})
+
+describe('deleteResourceThreads', () => {
+	test("should delete every thread of the resource with its waiting runs, and nobody else's", async () => {
+		// Given a thread with a deletion waiting for approval, a second thread, and a stranger's
+		const harness = createHarness({
+			replies: [toolCallReply(DELETE_TOOL, { budgetId: 'b-1' })]
+		})
+		await readTurn(await harness.run({ messages: [userMessage('Slet')] }))
+		const { threadId, resourceId } = harness.threadKey
+		const memory = harness.memory
+		await memory.createThread({ threadId: 'second', resourceId })
+		await memory.createThread({
+			threadId: 'theirs',
+			resourceId: 'org-1:user-2'
+		})
+		const agent = harness.mastra.getAgentById('chat')
+
+		// When the resource's threads are deleted
+		const deleted = await deleteResourceThreads({ memory, resourceId, agent })
+
+		// Then both of its threads and the waiting run are gone, and the stranger's stays
+		expect(deleted).toBe(2)
+		expect(await memory.getThreadById({ threadId })).toBeNull()
+		expect(await memory.getThreadById({ threadId: 'second' })).toBeNull()
+		expect(await memory.getThreadById({ threadId: 'theirs' })).not.toBeNull()
+		expect(
+			(await agent.listSuspendedRuns(harness.threadKey)).runs
+		).toHaveLength(0)
+	})
+
+	test('should go on past a failing thread with onError, and reject without it', async () => {
+		const harness = createHarness()
+		const memory = harness.memory
+		const resourceId = 'org-1:user-1'
+		await memory.createThread({ threadId: 'a', resourceId })
+		await memory.createThread({ threadId: 'b', resourceId })
+		const deleteThread = memory.deleteThread.bind(memory)
+		spyOn(memory, 'deleteThread').mockImplementation(async (id) => {
+			if (id === 'a') throw new Error('storage down')
+			await deleteThread(id)
+		})
+		const failed: string[] = []
+
+		expect(
+			await deleteResourceThreads({
+				memory,
+				resourceId,
+				onError: (_error, id) => failed.push(id)
+			})
+		).toBe(1)
+		await expect(deleteResourceThreads({ memory, resourceId })).rejects.toThrow(
+			'storage down'
+		)
+		expect(failed).toEqual(['a'])
+		expect(await memory.getThreadById({ threadId: 'b' })).toBeNull()
+	})
+})
+
+describe('deleteThreadEverywhere', () => {
+	test('should leave the thread listed when a cleanup fails, so a retry finishes the purge', async () => {
+		// Given a thread with a deletion waiting for approval, and a workflows store that fails once
+		const harness = createHarness({
+			replies: [toolCallReply(DELETE_TOOL, { budgetId: 'b-1' })]
+		})
+		await readTurn(await harness.run({ messages: [userMessage('Slet')] }))
+		const { threadId, resourceId } = harness.threadKey
+		const memory = harness.memory
+		const agent = harness.mastra.getAgentById('chat')
+		const workflows = await memory.storage.getStore('workflows')
+		const deleteRun = workflows!.deleteWorkflowRunById.bind(workflows)
+		let failures = 1
+		spyOn(workflows!, 'deleteWorkflowRunById').mockImplementation(
+			async (input) => {
+				if (failures-- > 0) throw new Error('storage down')
+				await deleteRun(input)
+			}
+		)
+
+		// When the first purge fails on the runs and the next one retries
+		await expect(
+			deleteResourceThreads({ memory, resourceId, agent })
+		).rejects.toThrow('storage down')
+		expect(await memory.getThreadById({ threadId })).not.toBeNull()
+		const retried = await deleteResourceThreads({ memory, resourceId, agent })
+
+		// Then the retry finds the thread and removes it with its waiting run
+		expect(retried).toBe(1)
+		expect(await memory.getThreadById({ threadId })).toBeNull()
+		expect(
+			(await agent.listSuspendedRuns(harness.threadKey)).runs
+		).toHaveLength(0)
 	})
 })
 
@@ -423,6 +559,26 @@ describe('sweepAbandonedRuns', () => {
 			workflowName: 'agentic-loop'
 		})
 		expect(runs).toHaveLength(2)
+	})
+
+	test("should read the workflows from the memory's storage, and sweep nothing without them", async () => {
+		const workflows = await suspendedRuns(['chat:a'])
+		const memory = (store: unknown) => ({
+			storage: { getStore: async () => store } as never
+		})
+
+		expect(
+			await sweepAbandonedRuns({
+				memory: memory(workflows),
+				olderThan: new Date('2026-10-10T00:00:00Z')
+			})
+		).toBe(1)
+		expect(
+			await sweepAbandonedRuns({
+				memory: memory(undefined),
+				olderThan: new Date('2026-10-10T00:00:00Z')
+			})
+		).toBe(0)
 	})
 
 	test('accepts a ThreadLock shorthand directly via `lock`', async () => {

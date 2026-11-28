@@ -2,6 +2,8 @@ import { createScorer } from '@mastra/core/evals'
 import { generateText, type LanguageModel, Output } from 'ai'
 import { z } from 'zod'
 import { isDefined } from 'hanzio'
+import type { EvalCase, EvalTrace } from './case.js'
+import type { EvalConfig } from './config.js'
 import {
 	type EvalScorer,
 	readRunOutput,
@@ -261,6 +263,75 @@ export function defineJudge<
 					JSON.stringify(results.analyzeStepResult)
 				)
 		}
+	}
+}
+
+/** What a good answer does in each bucket, and how the cases name their tools. */
+export type CaseTaskOptions<C extends EvalCase<unknown>> = {
+	readonly buckets: Readonly<Record<C['bucket'], string>>
+	/** The checks' `toolName`, so the judge reads the names the transcript shows. */
+	readonly toolName?: (name: string) => string
+}
+
+/**
+ * What a good answer does in a case, for the judge: its bucket's sentence,
+ * the tools it expects, and its `expect.expectations`.
+ */
+export function caseTask<C extends EvalCase<unknown>>(
+	testCase: C,
+	options: CaseTaskOptions<C>
+): string {
+	const name = options.toolName ?? ((tool: string) => tool)
+	const { tools = [], anyTool = [], expectations = [] } = testCase.expect
+	return [
+		options.buckets[testCase.bucket as C['bucket']],
+		tools.length ? `Expected tools: ${tools.map(name).join(', ')}.` : null,
+		anyTool.length
+			? `Expected one of these tools: ${anyTool.map(name).join(', ')}.`
+			: null,
+		...expectations
+	]
+		.filter(Boolean)
+		.join(' ')
+}
+
+export type CaseJudgeOptions<
+	C extends EvalCase<unknown>,
+	TContext
+> = CaseTaskOptions<C> &
+	(undefined extends TContext
+		? { readonly context?: (testCase: C, trace: EvalTrace) => TContext }
+		: {
+				/** What the judge call gets, such as the organization its usage is metered to. */
+				readonly context: (testCase: C, trace: EvalTrace) => TContext
+			})
+
+/**
+ * An eval config's `judge` from a `defineJudge` judge: each run is judged
+ * with the case's page, the trace's instruction facts and `caseTask` as
+ * the task.
+ */
+export function caseJudge<C extends EvalCase<unknown>, TContext = undefined>(
+	judge: {
+		readonly version: string
+		judge(input: JudgeInput, context: TContext): Promise<unknown>
+	},
+	options: CaseJudgeOptions<C, TContext>
+): NonNullable<EvalConfig<C>['judge']> {
+	return {
+		version: judge.version,
+		judge: (testCase, trace) =>
+			judge.judge(
+				{
+					turns: trace.turns,
+					...(testCase.page !== undefined && { page: testCase.page }),
+					...(trace.instructionFacts !== undefined && {
+						instructionFacts: trace.instructionFacts
+					}),
+					task: caseTask(testCase, options)
+				},
+				options.context?.(testCase, trace) as TContext
+			)
 	}
 }
 

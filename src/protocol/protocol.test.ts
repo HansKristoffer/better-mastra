@@ -3,11 +3,18 @@ import { describe, expect, test } from 'bun:test'
 import { chatErrorResponse } from '../turn/errors.js'
 import { classifyChatError } from '../client/errors.js'
 import { parseChatTurnBody } from '../turn/body.js'
+import type { PendingChange } from '../turn/changes.js'
+import type { ThreadSummary } from '../turn/threads.js'
 import {
 	chatResumeSchema,
 	chatTurnBodySchema,
 	clientToolDefSchema,
-	defineChatErrors
+	defineChatErrors,
+	deleteThreadInputSchema,
+	getThreadInputSchema,
+	listThreadsInputSchema,
+	pendingChangeSchema,
+	threadSummarySchema
 } from './index.js'
 import { z } from 'zod'
 
@@ -94,6 +101,83 @@ describe("an app's own body", () => {
 				locale: 'da'
 			})
 		).toBeUndefined()
+	})
+})
+
+/** True when A and B are the same type, readonly modifiers aside. */
+type Same<A, B> =
+	(<T>() => T extends Writable<A> ? 1 : 2) extends <
+		T
+	>() => T extends Writable<B> ? 1 : 2
+		? true
+		: false
+type Writable<T> = T extends unknown
+	? { -readonly [K in keyof T]: T[K] }
+	: never
+
+describe('the thread schemas', () => {
+	test('pendingChangeSchema parses exactly the PendingChange type', () => {
+		const same: Same<z.infer<typeof pendingChangeSchema>, PendingChange> = true
+		const change: PendingChange = {
+			kind: 'approval',
+			runId: 'r1',
+			toolCallId: 'c1',
+			toolName: 'tasks_create',
+			approvalId: 'r1::c1',
+			input: { title: 'Call back' }
+		}
+
+		expect(same).toBe(true)
+		expect(pendingChangeSchema.parse(change)).toEqual(change)
+		expect(
+			pendingChangeSchema.safeParse({ ...change, kind: 'other' }).success
+		).toBe(false)
+	})
+
+	test('threadSummarySchema takes a ThreadSummary with ISO dates and no title as null', () => {
+		const summary: ThreadSummary = {
+			id: 't1',
+			title: undefined,
+			createdAt: new Date('2026-11-01T10:00:00Z'),
+			updatedAt: new Date('2026-11-02T10:00:00Z')
+		}
+		const wire = {
+			...summary,
+			title: summary.title ?? null,
+			createdAt: summary.createdAt.toISOString(),
+			updatedAt: summary.updatedAt.toISOString()
+		}
+		const same: Same<
+			Omit<ThreadSummary, 'title' | 'createdAt' | 'updatedAt'>,
+			Omit<
+				z.infer<typeof threadSummarySchema>,
+				'title' | 'createdAt' | 'updatedAt'
+			>
+		> = true
+
+		expect(same).toBe(true)
+		expect(threadSummarySchema.parse(wire)).toEqual(wire)
+	})
+
+	test('the inputs default a page and refuse an empty thread id', () => {
+		expect(listThreadsInputSchema.parse({})).toEqual({ page: 0, perPage: 20 })
+		expect(listThreadsInputSchema.safeParse({ perPage: 51 }).success).toBe(
+			false
+		)
+		expect(getThreadInputSchema.safeParse({ threadId: '' }).success).toBe(false)
+		expect(
+			getThreadInputSchema.safeParse({ threadId: 't1', cursor: 'yesterday' })
+				.success
+		).toBe(false)
+		expect(deleteThreadInputSchema.parse({ threadId: 't1' })).toEqual({
+			threadId: 't1'
+		})
+		// An app narrows the id to its own format.
+		expect(
+			deleteThreadInputSchema
+				.extend({ threadId: z.uuid() })
+				.safeParse({ threadId: 't1' }).success
+		).toBe(false)
 	})
 })
 

@@ -93,6 +93,7 @@ export {
 	type AnswerRating,
 	type AnswerRatingStore,
 	createThreadHandlers,
+	deleteResourceThreads,
 	type DeleteThreadResult,
 	deleteThreadEverywhere,
 	ownsThread,

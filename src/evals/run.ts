@@ -17,7 +17,10 @@ import {
 	type EvalTrace,
 	type EvalTurn
 } from './case.js'
+import type { LlmUsageTotals } from '../models/pricing.js'
+import type { LlmCost } from '../models/route.js'
 import { DRY_RUN_KEY, dryRunResult } from '../tools/dryRun.js'
+import { type RunUsage, readStreamTextUsage } from '../usage/stream.js'
 
 /**
  * Request-context key an eval run sets: write tools wrapped in
@@ -65,6 +68,49 @@ export type EvalUsage = {
 	steps?: readonly unknown[]
 }
 
+/**
+ * The turn's usage (a `sinks.usage` event, or a finished turn's `usage`) as
+ * `reportUsage` takes it. It names no model, so the call is priced as the
+ * model under evaluation: the plan's `modelId` still names the production
+ * model when the eval swaps it.
+ */
+export function toEvalUsage(event: {
+	readonly totalUsage?: RunUsage | undefined
+	readonly steps?: readonly unknown[] | undefined
+}): EvalUsage {
+	const usage = readStreamTextUsage(event.totalUsage)
+	return {
+		...(usage && {
+			inputTokens: usage.inputTokens,
+			outputTokens: usage.outputTokens,
+			cacheReadTokens: usage.cacheReadTokens,
+			cacheWriteTokens: usage.cacheWriteTokens
+		}),
+		...(event.steps && { steps: event.steps })
+	}
+}
+
+/**
+ * What `cost` gets: the reported usage, with the fields the registry's
+ * `cost({ modelId, steps, usage })` reads, so `cost: llms.cost` prices it as
+ * it is.
+ */
+export type EvalCostInput = Omit<EvalUsage, 'steps'> & {
+	/** The reported model, else the model under evaluation. */
+	readonly modelId: string
+	/** The reported steps, or null when the report has none, as `llms.cost` takes it. */
+	readonly steps: readonly unknown[] | null
+	readonly usage: LlmUsageTotals
+}
+
+/** What a turn that may refuse returns, such as `runChatTurn`'s `ChatTurnResult`. */
+export type EvalTurnResult =
+	| { readonly kind: 'refused'; readonly code: string }
+	| {
+			readonly kind: 'stream'
+			readonly stream: ReadableStream<UIMessageChunk>
+	  }
+
 export type EvalTurnInput<C> = {
 	testCase: C
 	threadId: string
@@ -82,10 +128,16 @@ export type EvalTurnInput<C> = {
 	reportUsage: (usage: EvalUsage) => void
 }
 
-/** The app's production turn: anything that returns the turn's UI message stream. */
+/**
+ * The app's production turn: anything that returns the turn's UI message
+ * stream, or a `ChatTurnResult`, whose refusal fails the turn with its code.
+ */
 export type EvalTurnRunner<C> = (
 	input: EvalTurnInput<C>
-) => ReadableStream<UIMessageChunk> | Promise<ReadableStream<UIMessageChunk>>
+) =>
+	| ReadableStream<UIMessageChunk>
+	| EvalTurnResult
+	| Promise<ReadableStream<UIMessageChunk> | EvalTurnResult>
 
 export type RunEvalCaseOptions<C extends EvalCase<unknown>> = {
 	case: C
@@ -100,13 +152,18 @@ export type RunEvalCaseOptions<C extends EvalCase<unknown>> = {
 		testCase: C
 	) => unknown
 	dryRunKey?: string
-	/** USD for the usage, or null when unknown. */
+	/** USD for the usage, or null when unknown; the registry's `llms.cost` as it is. */
 	cost?: (
-		usage: EvalUsage,
+		usage: EvalCostInput,
 		modelId: string
-	) => number | null | Promise<number | null>
-	/** Called after the last turn, e.g. to delete the thread. */
-	cleanup?: (threadId: string) => unknown
+	) => number | null | LlmCost | Promise<number | null | LlmCost>
+	/**
+	 * Called after the last turn, e.g. to delete the thread. A memory has its
+	 * thread deleted, and a delete that fails is left to the retention sweep.
+	 */
+	cleanup?:
+		| ((threadId: string) => unknown)
+		| { deleteThread(threadId: string): Promise<unknown> }
 	instructionFacts?: unknown
 	/** Client-action round trips one turn may take, like the clients' 8. */
 	maxResubmits?: number
@@ -204,7 +261,7 @@ export async function runEvalCase<C extends EvalCase<unknown>>(
 				const startedAt = performance.now()
 				let firstTextAt: number | null = null
 				try {
-					const stream = await options.runTurn({
+					const result = await options.runTurn({
 						testCase,
 						threadId,
 						messages: resuming
@@ -216,6 +273,7 @@ export async function runEvalCase<C extends EvalCase<unknown>>(
 						abortSignal,
 						reportUsage: (record) => usage.push(record)
 					})
+					const stream = turnStream(result)
 					const observed = stream.pipeThrough(
 						new TransformStream<UIMessageChunk, UIMessageChunk>({
 							transform(chunk, controller) {
@@ -255,8 +313,9 @@ export async function runEvalCase<C extends EvalCase<unknown>>(
 					turn.outputTokens += record.outputTokens ?? 0
 					turn.cacheReadTokens += record.cacheReadTokens ?? 0
 					turn.cacheWriteTokens += record.cacheWriteTokens ?? 0
+					const input = costInput(record, options.modelId)
 					const cost = options.cost
-						? await options.cost(record, record.modelId ?? options.modelId)
+						? usdOf(await options.cost(input, input.modelId))
 						: null
 					turn.costUsd =
 						cost === null || turn.costUsd === null ? null : turn.costUsd + cost
@@ -294,7 +353,9 @@ export async function runEvalCase<C extends EvalCase<unknown>>(
 			if (turn.error) break
 		}
 	} finally {
-		await options.cleanup?.(threadId)
+		const cleanup = options.cleanup
+		if (typeof cleanup === 'function') await cleanup(threadId)
+		else await cleanup?.deleteThread(threadId).catch(() => {})
 	}
 
 	return {
@@ -305,6 +366,33 @@ export async function runEvalCase<C extends EvalCase<unknown>>(
 			: { instructionFacts: options.instructionFacts }),
 		turns
 	}
+}
+
+function turnStream(result: ReadableStream<UIMessageChunk> | EvalTurnResult) {
+	if (!('kind' in result)) return result
+	if (result.kind === 'refused') {
+		throw new Error(`The turn was refused: ${result.code}`)
+	}
+	return result.stream
+}
+
+function costInput(record: EvalUsage, modelId: string): EvalCostInput {
+	return {
+		...record,
+		modelId: record.modelId ?? modelId,
+		// Null, not [], so a cost that tests `usage.steps` reads a report without steps as before.
+		steps: record.steps ?? null,
+		usage: {
+			inputTokens: record.inputTokens ?? 0,
+			outputTokens: record.outputTokens ?? 0,
+			cacheReadTokens: record.cacheReadTokens,
+			cacheWriteTokens: record.cacheWriteTokens
+		}
+	}
+}
+
+function usdOf(cost: number | null | LlmCost) {
+	return typeof cost === 'object' && cost !== null ? cost.usd : cost
 }
 
 /** Maps the items with at most `limit` in flight, keeping their order. */
