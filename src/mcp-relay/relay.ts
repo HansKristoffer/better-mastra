@@ -54,10 +54,40 @@ export type McpRelayOptions<Caller> = {
 	 * Inputs the model never sees: removed from every listed schema (and its
 	 * `required`), filled on each call from the caller, and sent only to a
 	 * tool whose schema has them. A value of undefined leaves the input out.
+	 *
+	 * An object value is cut down to what this tool takes: when the tool's
+	 * schema lists the input's `properties`, only those are sent, without
+	 * undefined values, so one `app` value serves tools that each take a
+	 * part of it. A nested object is cut down the same way, by its own
+	 * schema. A schema that allows other properties (`additionalProperties`
+	 * true or a schema) gets the whole object. The function is told which
+	 * tool it fills, as the remote lists it, so it can skip work the tool
+	 * does not take.
 	 */
 	hiddenInputs?: Readonly<
-		Record<string, (caller: Caller) => unknown | Promise<unknown>>
+		Record<
+			string,
+			(
+				caller: Caller,
+				call: { readonly tool: Tool }
+			) => unknown | Promise<unknown>
+		>
 	>
+	/**
+	 * Told that the remote refused a call's credentials (HTTP 401), with the
+	 * headers it refused, such as to forget that cached token. Once it
+	 * resolves, the call is made again with fresh `headers`, once; a second
+	 * 401 is a tool error as without it. It runs within the call's deadline:
+	 * `signal` aborts when the call times out or its caller aborts, and the
+	 * call does not wait for it past then.
+	 */
+	onUnauthorized?: (
+		caller: Caller,
+		refused: {
+			readonly headers: Readonly<Record<string, string>>
+			readonly signal: AbortSignal
+		}
+	) => unknown | Promise<unknown>
 	/**
 	 * Tools and instructions to offer before any discovery answered, such as
 	 * the list the remote's SDK ships, under the remote's names. With them,
@@ -289,49 +319,67 @@ export function createMcpRelay<Caller>(
 				signal?.removeEventListener('abort', onCallerAbort)
 				if (signal?.aborted) throw error
 				options.onError?.(error, { phase: 'call', tool: name })
-				return toolError(
-					`${name} failed: this caller's credentials could not be prepared.`
-				)
+				return toolError(credentialsText(name))
 			}
 
-			const transport = new StreamableHTTPClientTransport(options.url, {
-				requestInit: { headers }
-			})
-			const client = new Client(CLIENT_INFO, {
-				versionNegotiation: { mode: 'auto' }
-			})
 			const timeoutOpt =
 				callTimeoutMs > 0 && Number.isFinite(callTimeoutMs)
 					? { timeout: callTimeoutMs }
 					: {}
-			const work = (async () => {
-				await client.connect(transport, {
-					...(discovered.prior && { prior: discovered.prior }),
-					signal: controller.signal,
-					...timeoutOpt
-				})
-				// Typed with the 2024 `toolResult` shape too; passed on as the remote sent it.
-				return (await client.callTool(
-					{ name: tool.name, ...(input && { arguments: input }) },
-					{ toolDefinition: tool, signal: controller.signal, ...timeoutOpt }
-				)) as CallToolResult
-			})()
+			const attempt = (attemptHeaders: Record<string, string>) =>
+				callRemote(
+					options.url,
+					attemptHeaders,
+					controller.signal,
+					async (client, transport) => {
+						await client.connect(transport, {
+							...(discovered.prior && { prior: discovered.prior }),
+							signal: controller.signal,
+							...timeoutOpt
+						})
+						// Typed with the 2024 `toolResult` shape too; passed on as the remote sent it.
+						return (await client.callTool(
+							{ name: tool.name, ...(input && { arguments: input }) },
+							{ toolDefinition: tool, signal: controller.signal, ...timeoutOpt }
+						)) as CallToolResult
+					}
+				)
 			try {
-				// The deadline holds even for a transport that ignores the abort signal.
-				return await Promise.race([
-					work,
-					new Promise<never>((_, reject) => {
-						if (controller.signal.aborted) {
-							reject(controller.signal.reason)
-							return
-						}
-						controller.signal.addEventListener(
-							'abort',
-							() => reject(controller.signal.reason),
-							{ once: true }
-						)
-					})
-				])
+				try {
+					return await attempt(headers)
+				} catch (error) {
+					if (
+						signal?.aborted ||
+						!options.onUnauthorized ||
+						httpStatusOf(error) !== 401
+					) {
+						throw error
+					}
+				}
+				// The remote refused the credentials: renew them and call once more, within the call's deadline.
+				try {
+					await untilAborted(
+						Promise.resolve(
+							options.onUnauthorized(caller, {
+								headers,
+								signal: controller.signal
+							})
+						),
+						controller.signal
+					)
+					headers = await untilAborted(
+						Promise.resolve(
+							options.headers(caller, { signal: controller.signal })
+						),
+						controller.signal
+					)
+				} catch (error) {
+					if (signal?.aborted) throw error
+					options.onError?.(error, { phase: 'call', tool: name })
+					return toolError(credentialsText(name))
+				}
+				if (controller.signal.aborted) throw controller.signal.reason
+				return await attempt(headers)
 			} catch (error) {
 				if (signal?.aborted) throw error
 				options.onError?.(error, { phase: 'call', tool: name })
@@ -339,13 +387,69 @@ export function createMcpRelay<Caller>(
 			} finally {
 				clearTimeout(timer)
 				signal?.removeEventListener('abort', onCallerAbort)
-				work.catch(() => {})
-				if (transport.sessionId) {
-					await transport.terminateSession().catch(() => {})
-				}
-				await client.close().catch(() => {})
 			}
 		}
+	}
+}
+
+/**
+ * One request to the remote on its own client and transport, sending
+ * `headers`. The deadline in `signal` holds even for a transport that
+ * ignores it; the session and client are closed before it returns.
+ */
+async function callRemote<T>(
+	url: URL,
+	headers: Record<string, string>,
+	signal: AbortSignal,
+	run: (client: Client, transport: StreamableHTTPClientTransport) => Promise<T>
+): Promise<T> {
+	const transport = new StreamableHTTPClientTransport(url, {
+		requestInit: { headers }
+	})
+	const client = new Client(CLIENT_INFO, {
+		versionNegotiation: { mode: 'auto' }
+	})
+	const work = run(client, transport)
+	try {
+		return await Promise.race([
+			work,
+			new Promise<never>((_, reject) => {
+				if (signal.aborted) {
+					reject(signal.reason)
+					return
+				}
+				signal.addEventListener('abort', () => reject(signal.reason), {
+					once: true
+				})
+			})
+		])
+	} finally {
+		work.catch(() => {})
+		if (transport.sessionId) {
+			await transport.terminateSession().catch(() => {})
+		}
+		await client.close().catch(() => {})
+	}
+}
+
+/** `work`, or the signal's reason once it aborts, even when `work` ignores the signal. */
+async function untilAborted<T>(
+	work: Promise<T>,
+	signal: AbortSignal
+): Promise<T> {
+	if (signal.aborted) throw signal.reason
+	let onAbort: (() => void) | undefined
+	try {
+		return await Promise.race([
+			work,
+			new Promise<never>((_, reject) => {
+				onAbort = () => reject(signal.reason)
+				signal.addEventListener('abort', onAbort, { once: true })
+			})
+		])
+	} finally {
+		work.catch(() => {})
+		if (onAbort) signal.removeEventListener('abort', onAbort)
 	}
 }
 
@@ -444,8 +548,10 @@ async function withHiddenInputs<Caller>(
 	const filledEntries = await Promise.all(
 		names.map(async (key): Promise<[string, unknown] | undefined> => {
 			if (!Object.hasOwn(listed, key)) return undefined
-			const value = await hidden[key]?.(caller)
-			return value === undefined ? undefined : [key, value]
+			const value = await hidden[key]?.(caller, { tool })
+			return value === undefined
+				? undefined
+				: [key, prunedTo(listed[key], value)]
 		})
 	)
 	const filled = Object.fromEntries(
@@ -454,6 +560,35 @@ async function withHiddenInputs<Caller>(
 		)
 	)
 	return { ...visible, ...filled }
+}
+
+/**
+ * An object `value` with only the properties `schema` lists and no undefined
+ * values, each one cut down by its own schema in turn; any other value, or a
+ * schema that lists none or allows others, as it is.
+ */
+function prunedTo(schema: unknown, value: unknown): unknown {
+	if (!isPlainObject(value) || !isPlainObject(schema)) return value
+	const { properties, additionalProperties } = schema
+	if (!isPlainObject(properties)) return value
+	if (additionalProperties === true || isPlainObject(additionalProperties)) {
+		return value
+	}
+	return Object.fromEntries(
+		Object.entries(value).flatMap(([key, field]) =>
+			field !== undefined && Object.hasOwn(properties, key)
+				? [[key, prunedTo(properties[key], field)]]
+				: []
+		)
+	)
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+	return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function credentialsText(name: string) {
+	return `${name} failed: this caller's credentials could not be prepared.`
 }
 
 function unreachableText(name: string) {
