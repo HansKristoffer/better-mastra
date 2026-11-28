@@ -617,7 +617,39 @@ To dictate into a text field, `useDictationField(text, options)` in Vue (`text` 
 
 ## Embeddings (`better-mastra/embeddings`)
 
-`createEmbedder({ model, cache })` gives `embedQuery` for the hot path (in-process cache in front of a shared Redis one, concurrent calls for one query share a request) and `embedMany` for indexing (batched, bounded concurrency, every vector checked).
+`createEmbedder({ model, cache })` gives `embedQuery` for the hot path (in-process cache in front of a shared Redis one, concurrent calls for one query share a request) and `embedMany` for indexing (batched, bounded concurrency, every vector checked). Reuse one embedder per model for both.
+
+```ts
+import { createEmbedder } from 'better-mastra/embeddings'
+
+const embedder = createEmbedder({
+	model: openai.embeddingModel('text-embedding-3-small'),
+	cache: { get: (key) => redis.get(key), set: (key, value, ttl) => redis.setex(key, ttl, value) },
+	maxInputBytes: 8_000, // or maxInputChars
+	batchSize: 128,
+	batchTokenBudget: { tokens: 250_000 }, // OpenAI caps a request at 300k tokens
+	onRejectedInput: { kind: 'null', retryChars: 4_000 },
+	telemetry: { recordInputs: false, recordOutputs: false },
+	queryTimeoutMs: 10_000
+})
+
+// Search: rank by keywords alone when the vector is not there within 450 ms.
+const query = await embedder.embedQuery(text, undefined, { budgetMs: 450, hedgeAfterMs: 200 })
+
+// Indexing: one vector per text, in order; null for a text the model refused.
+const vectors = await embedder.embedMany(chunks, undefined, { abortSignal })
+```
+
+Every option is opt-in; without them the embedder behaves as before.
+
+- `maxInputChars` and `maxInputBytes` cut every input, query or document, before it is sent. The byte cap never cuts inside a character, and since a token covers at least one UTF-8 byte it caps tokens in every language. A query is cached under its cut text.
+- `batchTokenBudget: { tokens, charsPerToken = 3 }` also closes a batch once its estimated tokens (characters / `charsPerToken`) would pass `tokens`. `batchSize` still caps the count.
+- `onRejectedInput` decides what a 400 from the provider does to `embedMany`. `'throw'` (the default) fails the call. `{ kind: 'null' }` splits the batch in halves down to the input at fault, and gives that input `null` while the rest get their vectors; `retryChars` tries it once more cut to that length first. It splits only for a 400 about the text: `isRejectedInput(error)` decides, by default `isRejectedEmbeddingInput`, which reads a 400 whose message or body speaks of the input, its tokens or its length. A 400 about the request, such as an unsupported `dimensions`, throws at once, as do other failures, and so does a batch whose every input comes back rejected. Pass your own `isRejectedInput` when your provider words it otherwise, such as by its error code. With `kind: 'null'`, `embedMany` is typed `(number[] | null)[]`.
+- `telemetry` is passed to the AI SDK's `embed` and `embedMany` as it is. Unset, the AI SDK's default applies, which records inputs and outputs whenever a telemetry integration is registered.
+- `embedQuery(value, context, { budgetMs })` resolves `null` when the vector isn't there within `budgetMs`, or the request failed (logged). The request runs on, reports its usage and fills both caches, so the next page or the same query answers from memory. Without `budgetMs`, `embedQuery` waits and throws as before.
+- `hedgeAfterMs` sends a second request when the first has not answered that long after it went out; the first valid answer wins (a vector of the wrong size does not) and the other is aborted. Set it near your p90 and below `budgetMs`. Concurrent calls share one request, so the call that starts it decides whether it hedges.
+- `queryTimeoutMs` aborts a query's request after that long, and fails it then even if the model ignores the abort, so the next call asks again. Set it with `budgetMs`: a request that never answers would otherwise hold every later call for that query.
+- `hasCachedQuery(value)` tells whether `embedQuery(value)` answers from this process, from a remembered vector or a request already in flight, so a search can plan for the round trip.
 
 ## Evals (`better-mastra/evals`)
 
