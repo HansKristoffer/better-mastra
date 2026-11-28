@@ -35,6 +35,7 @@ ESM only, Node 20+ or Bun. Every peer is optional and loaded only by the subpath
 | `better-mastra/analytics` | A span processor that strips conversation text, a turn's model calls, PostHog LLM analytics | `@mastra/core` types, `zod` |
 | `better-mastra/evals` | Eval cases, checks and an LLM judge, run through your production turn | `@mastra/core`, `ai`, `zod` |
 | `better-mastra/mcp-relay` | Another MCP server's tools offered on your own MCP server, called as the current user | `@modelcontextprotocol/client` (+ `/server` for `withRelayedTools`) |
+| `better-mastra/mcp-relay/mastra` | A relay's tools as `defineTool` agent tools, called as the run's caller | `@modelcontextprotocol/client`, `@mastra/core` |
 
 Two CLIs ship with it: `better-mastra-evals` and `better-mastra-tool-manifest`.
 
@@ -719,12 +720,44 @@ const handler = createMcpHandler(async ({ authInfo }) => {
 - Nothing reaches the remote until a relayed tool is listed or called, `instructions()` is read or `warm()` is called. Then the relay discovers the remote, without a caller's headers, keeps the answer, and refreshes it in the background once it is older than `discovery.refreshAfterMs` (10 minutes), so a remote's new tools arrive without a restart. On a 2026-07-28 remote each call is then one HTTP request; a 2025-era remote gets an `initialize` per call.
 - A remote that is down, or whose whole discovery takes longer than `discovery.timeoutMs` (5 s), leaves your own tools working: the listing has only yours, `instructions()` gives `''`, a call says the service could not be reached, and the relay tries again after `discovery.retryAfterMs` (30 s).
 - `known: { tools, instructions }` (such as the list the remote's SDK ships) is offered at once, before any discovery answered, and a call to one of those tools goes to the remote even while discovery fails. Then nothing waits on the remote.
-- `tools: { file_feedback: { as: 'send_feedback' } }` offers only the tools you name, under names you choose. `hiddenInputs: { app: (caller) => caller.app }` removes an input from every listed schema and fills it on each call, for the tools whose schema has it.
+- `tools: { file_feedback: { as: 'send_feedback' } }` offers only the tools you name, under names you choose.
+- `hiddenInputs: { app: (caller, { tool }) => caller.app }` removes an input from every listed schema and fills it on each call, for the tools whose schema has it. An object value is cut down to the properties that tool's schema lists for it, without undefined values, so one `app` serves a tool that takes all of it and one that takes only `attachments`. A nested object is cut down the same way, by its own schema. A schema with `additionalProperties: true` (or a schema) gets the whole object. `tool` is the tool as the remote lists it, so the function can skip work the tool does not take.
 - A refused credential (401, 403), any other HTTP failure and a remote error come back as a tool error result the agent can read. Only an aborted call throws. Neither the error text nor `onError` repeats the call's arguments.
+- `onUnauthorized: (caller, { headers, signal }) => forgetToken(caller, headers)` is called on a 401 with the headers the remote refused. Once it resolves, the call is made again with fresh `headers`, once. A second 401 is a tool error as above. It runs within the call's deadline: `signal` aborts when the call times out or its caller aborts, and the call does not wait for it past then.
 - A relayed tool named like one of yours, or like another relay's, fails `tools/list`. Give the relay a `prefix`.
 - `relay.tools()` and `relay.callTool(name, args, caller)` are there for a server that registers its tools another way.
 
+`mcpResultText(result, { link?, maxChars? })` is the text an agent reads for a tool result: text blocks as they are, an embedded resource's text, a line per `resource_link` (`link(uri)` writes it), `[image omitted]` for what the model cannot read, and `structuredContent` as JSON when there is no content (a 2024 remote's `toolResult` too). It does not look at `isError`.
+
 The subpath loads `@modelcontextprotocol/client` and nothing from Mastra or the AI SDK, so an app without them can use it: install `better-mastra @modelcontextprotocol/client @modelcontextprotocol/server` (MCP SDK 2.x). Every Mastra and AI SDK peer is optional, so nothing else is installed for it.
+
+### Relayed tools as agent tools (`better-mastra/mcp-relay/mastra`)
+
+`relayTools(relay, options)` gives the relay's tools to your own agent as `defineTool` definitions, under their relayed names, with the remote's description and input schema (`jsonSchemaInput`: the remote checks its own input) and the hidden inputs already left out.
+
+```ts
+import { relayTools, type RelayToolsOptions } from 'better-mastra/mcp-relay/mastra'
+import { toToolSet } from 'better-mastra/tools'
+import { defineRequestContextHolder } from 'better-mastra/turn'
+
+const reporter = defineRequestContextHolder<{ userId: string }>('reporter')
+
+// Once, at module scope: the tools are built once per relay, discovered list and options object.
+const feedbackToolOptions: RelayToolsOptions<{ userId: string }> = {
+	caller: (requestContext) => reporter.get(requestContext),
+	maskErrors: true
+}
+
+// Per turn, after `reporter.set(requestContext, { userId })`:
+const { tools, toolTiers } = toToolSet([...ownTools, ...(await relayTools(feedback, feedbackToolOptions))])
+```
+
+- `caller(requestContext, context)` says who a call acts as. `context` is Mastra's tool execution context, for what only the run knows, such as its messages.
+- `tier(tool)` defaults to `'read'` for a tool the remote marks `readOnlyHint`, else `'write'`. `invalidates(tool)` names the data a tool changes.
+- A call that worked returns `mcpResultText(result)`, or what `toResult(result, { tool, caller })` makes of it. An error result is thrown as a `ToolRefusal`, so the model reads the remote's message even with `maskErrors`: MCP puts a tool's errors in its result for the model to read, such as "no item has that id". For a remote whose error text should not reach the model (internal details, another party's wording), `remoteErrors: 'error'` throws it as a plain `Error` instead, which `maskErrors` replaces with its sentence and hands to its `onError`. That also masks the relay's own failure sentences (the remote is down, a credential was refused), so the model can no longer tell the user why.
+- While the remote cannot be reached and no `known` tools are set, the list is empty and the agent runs without them.
+
+This subpath needs `@mastra/core` as well; `better-mastra/mcp-relay` stays free of it.
 
 ## Mastra Studio
 
