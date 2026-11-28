@@ -7,7 +7,8 @@ import {
 	h,
 	nextTick,
 	ref,
-	shallowRef
+	shallowRef,
+	watch
 } from 'vue'
 import { renderToString } from 'vue/server-renderer'
 import { z } from 'zod'
@@ -24,6 +25,7 @@ import {
 import {
 	ToolParts,
 	useChatComposer,
+	useAttachmentDraft,
 	useChatSession,
 	useChatThread,
 	useScreenContext,
@@ -600,5 +602,82 @@ describe('ToolParts', () => {
 		)
 
 		expect(html.replace(/<!--.*?-->/g, '')).toBe('<p>false:0</p>')
+	})
+})
+
+describe('useAttachmentDraft', () => {
+	test('reads the draft reactively and stops listening with its scope', async () => {
+		let finish!: (part: {
+			type: 'file'
+			mediaType: string
+			url: string
+		}) => void
+		const scope = effectScope()
+		const draft = scope.run(() =>
+			useAttachmentDraft({
+				maxCount: 3,
+				refuse: () => null,
+				upload: () =>
+					new Promise((resolve) => {
+						finish = resolve
+					}),
+				onError: () => {},
+				tooMany: () => 'too many',
+				uploadFailed: () => 'failed'
+			})
+		)!
+		const seen: number[] = []
+		const stop = watch(
+			() => draft.parts().length,
+			(count) => seen.push(count)
+		)
+		const uploading = computed(() => draft.uploading())
+
+		draft.add([{ name: 'a.md', size: 1 }])
+		await nextTick()
+		expect(uploading.value).toBe(true)
+		expect(draft.entries()).toHaveLength(1)
+
+		finish({ type: 'file', mediaType: 'text/markdown', url: 'attachment:a' })
+		await wait(0)
+		await nextTick()
+		expect(seen).toEqual([1])
+		expect(uploading.value).toBe(false)
+
+		scope.stop()
+		draft.reset()
+		await nextTick()
+		expect(draft.entries()).toHaveLength(1)
+		stop()
+	})
+
+	test('cancels a running upload when its scope ends, without an error', async () => {
+		let fail!: (error: Error) => void
+		let signal!: AbortSignal
+		const errors: string[] = []
+		const scope = effectScope()
+		const draft = scope.run(() =>
+			useAttachmentDraft({
+				maxCount: 3,
+				refuse: () => null,
+				upload: (_file, _meta, uploadSignal) => {
+					signal = uploadSignal
+					return new Promise((_resolve, reject) => {
+						fail = reject
+					})
+				},
+				onError: (message) => errors.push(message),
+				tooMany: () => 'too many',
+				uploadFailed: () => 'failed'
+			})
+		)!
+
+		draft.add([{ name: 'a.md', size: 1 }])
+		scope.stop()
+
+		expect(signal.aborted).toBe(true)
+		fail(new Error('aborted'))
+		await wait(0)
+		expect(errors).toEqual([])
 	})
 })

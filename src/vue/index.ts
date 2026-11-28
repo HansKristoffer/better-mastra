@@ -28,6 +28,8 @@ import {
 } from 'vue'
 
 import type {
+	AttachmentDraft,
+	AttachmentDraftOptions,
 	Card,
 	CardRegistry,
 	CardSchemas,
@@ -36,6 +38,7 @@ import type {
 	ChatSessions,
 	ChatSnapshot,
 	PendingApproval,
+	DraftFile,
 	PendingChange,
 	ScreenContextStack,
 	ScreenEntry,
@@ -44,6 +47,7 @@ import type {
 	TurnViewOptions
 } from '../client/index.js'
 import {
+	createAttachmentDraft,
 	DEFAULT_CHAT_THROTTLE_MS,
 	isChatTurnBusy,
 	nextRevealLength,
@@ -259,6 +263,38 @@ export function useChatSession(
 		clearRestoredDraft: (...args) => current().clearRestoredDraft(...args),
 		showStored: (...args) => current().showStored(...args),
 		resumeStream: () => current().resumeStream()
+	}
+}
+
+/**
+ * The files on the next message (`createAttachmentDraft`), with reactive
+ * reads: `entries()` in a template, and `parts` and `uploading` straight into
+ * a composer's `files` and `uploading`. When the scope ends, listening
+ * stops and every upload still running is cancelled, without an `onError`.
+ */
+export function useAttachmentDraft<TFile extends DraftFile = DraftFile>(
+	options: AttachmentDraftOptions<TFile>
+): AttachmentDraft<TFile> {
+	const draft = createAttachmentDraft(options)
+	const entries = shallowRef(draft.entries())
+	const parts = shallowRef(draft.parts())
+	const unsubscribe = draft.subscribe(() => {
+		entries.value = draft.entries()
+		parts.value = draft.parts()
+	})
+
+	if (getCurrentScope() !== undefined) {
+		onScopeDispose(() => {
+			unsubscribe()
+			draft.reset()
+		})
+	}
+
+	return {
+		...draft,
+		entries: () => entries.value,
+		parts: () => parts.value,
+		uploading: () => entries.value.some((entry) => entry.uploading)
 	}
 }
 

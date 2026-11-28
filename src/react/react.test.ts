@@ -33,6 +33,7 @@ const { act, renderHook } = await import('@testing-library/react')
 const {
 	ToolParts,
 	useChatComposer,
+	useAttachmentDraft,
 	useChatSession,
 	useScreenContext,
 	useWordReveal
@@ -466,5 +467,79 @@ describe('ToolParts', () => {
 				})
 			)
 		).toBe('<p>false:0</p>')
+	})
+})
+
+describe('useAttachmentDraft', () => {
+	test('keeps one draft, re-renders on changes and reads the latest options', async () => {
+		let finish!: (part: {
+			type: 'file'
+			mediaType: string
+			url: string
+		}) => void
+		const errors: string[] = []
+		const { result, rerender } = renderHook(
+			({ max }: { max: number }) =>
+				useAttachmentDraft({
+					maxCount: max,
+					refuse: () => null,
+					upload: () =>
+						new Promise((resolve) => {
+							finish = resolve
+						}),
+					onError: (message) => errors.push(message),
+					tooMany: (count) => `at most ${count}`,
+					uploadFailed: () => 'failed'
+				}),
+			{ initialProps: { max: 1 } }
+		)
+		const first = result.current
+
+		act(() => result.current.add([{ name: 'a.md', size: 1 }]))
+		expect(result.current.uploading()).toBe(true)
+
+		await act(async () => {
+			finish({ type: 'file', mediaType: 'text/markdown', url: 'attachment:a' })
+		})
+		expect(result.current.parts()).toHaveLength(1)
+		expect(result.current.uploading()).toBe(false)
+
+		act(() => result.current.add([{ name: 'b.md', size: 1 }]))
+		expect(errors).toEqual(['at most 1'])
+
+		rerender({ max: 2 })
+		act(() => result.current.add([{ name: 'b.md', size: 1 }]))
+		expect(result.current.entries()).toHaveLength(2)
+		expect(result.current).toBe(first)
+	})
+
+	test('cancels a running upload on unmount, without an error', async () => {
+		let fail!: (error: Error) => void
+		let signal!: AbortSignal
+		const errors: string[] = []
+		const { result, unmount } = renderHook(() =>
+			useAttachmentDraft({
+				maxCount: 3,
+				refuse: () => null,
+				upload: (_file, _meta, uploadSignal) => {
+					signal = uploadSignal
+					return new Promise((_resolve, reject) => {
+						fail = reject
+					})
+				},
+				onError: (message) => errors.push(message),
+				tooMany: () => 'too many',
+				uploadFailed: () => 'failed'
+			})
+		)
+
+		act(() => result.current.add([{ name: 'a.md', size: 1 }]))
+		unmount()
+
+		expect(signal.aborted).toBe(true)
+		await act(async () => {
+			fail(new Error('aborted'))
+		})
+		expect(errors).toEqual([])
 	})
 })

@@ -22,12 +22,15 @@ import {
 } from 'react'
 
 import type {
+	AttachmentDraft,
+	AttachmentDraftOptions,
 	Card,
 	CardRegistry,
 	CardSchemas,
 	ChatSession,
 	ChatSessionSnapshot,
 	ChatSnapshot,
+	DraftFile,
 	ScreenContextStack,
 	ScreenEntry,
 	ToolPart,
@@ -35,6 +38,7 @@ import type {
 	TurnViewOptions
 } from '../client/index.js'
 import {
+	createAttachmentDraft,
 	DEFAULT_CHAT_THROTTLE_MS,
 	isChatTurnBusy,
 	nextRevealLength,
@@ -295,6 +299,44 @@ export function useChatComposer(
 	}, [setText])
 
 	return { text, setText, canSend: canSendWith(text, state, options), submit }
+}
+
+/**
+ * The files on the next message (`createAttachmentDraft`), one draft for the
+ * component's life. It re-renders on every change, so `parts` and
+ * `uploading` go straight into a composer's `files` and `uploading`. The
+ * options are read from the latest render. Unmounting cancels every upload
+ * still running, without an `onError`.
+ */
+export function useAttachmentDraft<TFile extends DraftFile = DraftFile>(
+	options: AttachmentDraftOptions<TFile>
+): AttachmentDraft<TFile> {
+	const latest = useRef(options)
+	latest.current = options
+
+	const [draft] = useState(() =>
+		createAttachmentDraft<TFile>({
+			get maxCount() {
+				return latest.current.maxCount
+			},
+			get name() {
+				return latest.current.name
+			},
+			get mediaTypes() {
+				return latest.current.mediaTypes
+			},
+			refuse: (file) => latest.current.refuse(file),
+			upload: (file, meta, signal) => latest.current.upload(file, meta, signal),
+			onError: (message, cause) => latest.current.onError(message, cause),
+			tooMany: (max) => latest.current.tooMany(max),
+			uploadFailed: (name, cause) => latest.current.uploadFailed(name, cause)
+		})
+	)
+
+	useSyncExternalStore(draft.subscribe, draft.entries, draft.entries)
+	useEffect(() => () => draft.reset(), [draft])
+
+	return draft
 }
 
 /**
