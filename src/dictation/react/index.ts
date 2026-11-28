@@ -130,6 +130,88 @@ export function useDictation(options: UseDictationOptions) {
 	return { phase, notice, transcript, start, stop, cancel }
 }
 
+/** A controlled text field: its value and its change handler. */
+export interface DictationField {
+	readonly value: string
+	readonly onChangeText: (text: string) => void
+}
+
+/**
+ * Dictation into a text field: `toggle` starts it, appending after what the
+ * field holds, and a second `toggle` waits for the last words and stops. Each
+ * update rewrites only the dictated tail, so interim words are replaced as
+ * they firm up. Any other change to the field (typing, or send-and-clear)
+ * cancels the dictation, so late words never land in a field that moved on.
+ * `typedOver`: the field holds text this dictation did not write, as when a
+ * composer shows Send in the microphone's place.
+ */
+export function useDictationField(
+	field: DictationField,
+	options: UseDictationOptions
+): ReturnType<typeof useDictation> & {
+	readonly toggle: () => void
+	readonly typedOver: boolean
+} {
+	// The text before the dictation, fixed when it starts.
+	const prefix = useRef('')
+	// The last value the dictation wrote; any other value came from outside.
+	const written = useRef('')
+	const latest = useRef(field)
+	latest.current = field
+	// The text heard since the last render. It is written once a render shows
+	// the field still holds what the dictation wrote: a clear in the same tick
+	// has not rendered yet when the words arrive.
+	const heard = useRef<string | undefined>(undefined)
+	const [, setHeardCount] = useState(0)
+
+	const dictation = useDictation({
+		...options,
+		onTranscript: (transcript) => {
+			heard.current = `${prefix.current}${transcriptText(transcript)}`.trimEnd()
+			setHeardCount((count) => count + 1)
+			options.onTranscript?.(transcript)
+		}
+	})
+	const { phase, start, stop, cancel } = dictation
+	const phaseRef = useRef(phase)
+	phaseRef.current = phase
+
+	// No dependency list: any render with a value the dictation did not write
+	// ends it, and drops the words heard meanwhile.
+	useEffect(() => {
+		const next = heard.current
+		heard.current = undefined
+
+		if (field.value !== written.current) {
+			if (phase !== 'idle') cancel()
+			return
+		}
+
+		if (next !== undefined && next !== field.value) {
+			written.current = next
+			field.onChangeText(next)
+		}
+	})
+
+	const toggle = useCallback(() => {
+		if (phaseRef.current === 'idle') {
+			const { value } = latest.current
+			const base = value.trimEnd()
+			prefix.current = base ? `${base} ` : ''
+			written.current = value
+			void start()
+		} else if (phaseRef.current === 'listening') {
+			stop()
+		}
+	}, [start, stop])
+
+	return {
+		...dictation,
+		toggle,
+		typedOver: field.value.trim() !== '' && field.value !== written.current
+	}
+}
+
 /** The live text in a component that shows it: `useDictationText(dictation.transcript)`. */
 export function useDictationText(channel: DictationTranscriptChannel): string {
 	return useSyncExternalStore(channel.subscribe, channel.read, channel.read)
