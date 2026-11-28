@@ -159,6 +159,8 @@ llms.resolveMastraLlm('google/gemini-3.5-flash') // typed for a Mastra agent
 await llms.cost({ modelId, steps, usage }) // reported by the route, or estimated from pricing
 ```
 
+`usage` takes a turn's `readStreamTextUsage(event.totalUsage)` as it is, cache reads (`cacheReadTokens`) and writes included, so `llms.cost({ modelId, steps: event.steps, usage: readStreamTextUsage(event.totalUsage) })` needs no remapping.
+
 A route without a key is not loaded, nor is its SDK, so missing optional peers never break startup. Built-in routes: `openrouter`, `anthropic-direct`, `openai-direct`, `requesty`, `inception`, `vertex-eu`; add or replace routes with `routes`. Keep the full id in config and metrics; only the SDK sees the provider's id. `parseModelId(id, { routes })` reads an id the same way without loading the registry or its keys.
 
 A model missing from the pricing table costs `null` on a route that does not report its own spend (Vertex, Inception, the direct APIs); pass `pricing` for the models you use.
