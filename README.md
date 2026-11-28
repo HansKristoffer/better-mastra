@@ -303,6 +303,31 @@ defineTool({
 
 - **Events**: `onToolResult` per tool result, `onSaved` when a request ended with its answer stored (never for a stop, a failure or a reattach that found nothing), `onFailure` for analytics. A turn that ends `failed` says why in `failure.kind`: `refused`, `server-error`, `connection-lost`, `follow-up-budget-exhausted`, or `truncated` when the model reached its output-token limit, where Try again writes the answer again. `pendingApproval(turn)` is the approval a waiting turn waits for. `prepareBody(request, body)` gets the default body to add your fields to. A refusal carries `retryAfterSeconds` when the server sent one.
 
+### What a chat panel draws
+
+The session's state is low-level; the helpers below read it the way a chat panel draws it, so the app keeps only its own sentences and markup.
+
+- **Turn view**: `readTurnView(session.getSnapshot(), session.chat.getSnapshot(), { reasoningVisible, showsProgress, loading })` gives `busy`, `waiting`, `queued` (the message held while the turn runs), `problem`, `listStatus` (`ready`, `submitted` while loading or thinking, `streaming`), `thinking` (busy with nothing on screen showing the work), `pendingApproval` with the `input` its tool would run with, `latestAssistantId` (the answer that stays open while `busy`) and the session's `changeMarks`. The bindings return it as `view`, with `respondToApproval(approvalId, approved, reason?)` for that approval: it answers only while the view still shows that id, and returns false otherwise, so a dialog left open across a thread switch never answers the next thread's approval. Both are on Vue's `useChatSession` and `useChatThread` (which passes its own `loading`), React's `useChatSession`. Pass the options as `turnView` (a getter in Vue). `showsProgress(message)` counts progress the app draws itself, such as an activity list with a "Working on it" header.
+- **Problems**: `problem` is a `TurnProblem`: a failed turn's `connection-lost`, `follow-up-budget-exhausted`, `truncated`, `server-error` (with `message`, the sentence the server's stream ended with, to show as it is, and `error`, the raw error for logs: a failed response's or the network's text never reaches `message`) or `refused` (with its `code` and `retryAfterSeconds`), or `stopped` with the `reason` the server stopped the answer early for, such as `TOOL_CALL_BUDGET_STOP_REASON`. `canRetry` says whether Try again helps. The app maps it to copy:
+
+  ```ts
+  import { TOOL_CALL_BUDGET_STOP_REASON, type TurnProblem } from 'better-mastra/client'
+  import { typedSwitch } from 'hanzio'
+
+  const sentence = (problem: TurnProblem) =>
+  	typedSwitch(problem, 'kind', {
+  		'connection-lost': () => t('chat.networkError'),
+  		'follow-up-budget-exhausted': () => t('chat.stopped'),
+  		truncated: () => t('chat.cutOff'),
+  		'server-error': ({ message }) => message ?? t('chat.somethingWentWrong'),
+  		refused: ({ code }) => refusalSentence(code), // usage_limited, message_too_long, turn_in_progress, …
+  		stopped: ({ reason }) => (reason === TOOL_CALL_BUDGET_STOP_REASON ? t('chat.stopped') : t('chat.somethingWentWrong'))
+  	})
+  ```
+- **Composer**: `useChatComposer(thread, { files, uploading })` (Vue and React) returns `text` (with `setText` in React), `canSend` and `submit()`. A message the turn hands back (`restoredDraft`) returns to the field once, and only into an empty one. Text queues while the turn runs; a message with files never does, and nothing goes out while `uploading()` is true. `submit()` clears the text when the message went out; reset the attachments when it returns true.
+- **Tool status**: `toolPartStatus(part, view)` reads a tool part as `running`, `waiting`, `done`, `failed` or `declined`. A call still without a result once the turn is no longer busy never ran, so it is `failed` instead of a spinner that turns for ever; while the turn `waiting`s for the user it is `waiting`. A change the session marked (`changeMarks`, on the view) reads `failed` once the server no longer has it, and `declined` when the user moved on, instead of `waiting` for ever. `registry.fold(parts, { ...view, last })` gives each `steps` group `working` (a step runs, or the group ends the message while busy) and a `failed` count; `<ToolParts busy waiting last>` passes both to `Steps`.
+- **Labels**: `describeToolInput(input, { limit: 6, maxLength: 80, omit: [] })` gives one `{ key, value }` line per field with a value, for an approval prompt. `humanizeToolName(name)` reads `navigateToPage` as "Navigate to page"; with `{ namespaceSeparator: '_', withoutNamespace }` it reads `deal_getKanbanStats` as "Get kanban stats".
+
 Nothing in `/client` or `/react` touches the DOM, so both run in React Native.
 
 ### Rendering an answer on the web
@@ -526,6 +551,8 @@ app.post('/dictation/key', async () => Response.json(await issueSonioxTemporaryK
 ```
 
 The client uses `useDictation({ locale, requestKey, microphone, onDictated })` from `/react` (React Native: `audioApiMicrophone(() => import('react-native-audio-api'))`) or `/vue` (browser microphone by default). It returns `phase`, `start`, `stop`, `cancel` and the live transcript.
+
+To dictate into a text field, `useDictationField(text, options)` in Vue (`text` a ref, such as a `defineModel`) or `useDictationField({ value, onChangeText }, options)` in React adds `toggle` and `typedOver`. `toggle` starts dictating after the text the field holds and, pressed again, waits for the last words and stops. Each update rewrites only the dictated tail, and any other change to the field (typing, or sending and clearing it) cancels the dictation. `typedOver` is true while the field holds text the dictation did not write, as when Send takes the microphone's place.
 
 ## Embeddings (`better-mastra/embeddings`)
 

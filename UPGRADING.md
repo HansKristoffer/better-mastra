@@ -16,7 +16,7 @@ Each name must appear on one line. With npm, `npm ls @mastra/core zod ai` shows 
 
 ## 0.12.0
 
-No export was removed or renamed, and no existing union requires new switch cases. Dictation moves to the Soniox model that keeps working after 2026-12-15, one check now catches what it used to miss, and new helpers replace glue both apps wrote by hand.
+No export was removed or renamed, and no existing union requires new switch cases. Dictation moves to the Soniox model that keeps working after 2026-12-15, one eval check now catches writes it used to miss, and new helpers replace glue the apps wrote by hand: eval adapters, thread schemas and route shorthands on the server, and the turn view, composer, tool status and dictation field in the chat clients.
 
 ### Default behaviour changes
 
@@ -25,6 +25,7 @@ No export was removed or renamed, and no existing union requires new switch case
 - **`noWrites` counts dry-run writes without an `isWrite`.** `expectationChecks` and `checkTrace` used to count only held approvals as writes unless the app passed `isWrite`, so a case with `expect: { noWrites: true }` passed while the model called a write tool. A call whose output is the dry-run marker (`isDryRunResult(call.output)`, which every `defineTool` tool that is not tier `read` returns in an eval run) now always counts as a write, and the app's `isWrite` adds to it instead of replacing it.
 
   **Check afterwards.** Run the suites that hold `noWrites` cases. A case that starts failing with `changes nothing: wrote with <tool>` was passing wrongly before: the model wrote. Fix the prompt or the case, not the check. An `isWrite` that only restated `tier !== 'read'` for server tools can shrink to the client actions that edit something, such as a page action that saves a form.
+- **A stored approval carries its tool's input.** `rebuildPendingApprovals`, and so `showStored`, gives a restored approval part without an `input` the one the server listed in `pendingChanges`, so the change the turn waits for has it too. `pendingApproval(turn, messages)` takes the messages as a new, optional second argument and fills a missing `input` from the matching tool part, newest message first. Vue's `useChatThread().pendingApproval` now does this, and is typed `PendingApproval` (an approval whose `input` is always present). Check afterwards: an app-side lookup of the approval's input (`toolInputOf`, `findPendingApproval`) can go; `pendingApproval` returns a copy, not the change object, when it filled the input.
 
 ### Worth adopting
 
@@ -51,6 +52,52 @@ No export was removed or renamed, and no existing union requires new switch case
 - **`clientActionToolSet(clientTools, { serverTools })`** in `better-mastra/tools` gives page actions their tiers (`'approval'` or `'page'`) and the approval list, and drops a page action whose name shadows a server tool.
 - **`toToolName` is typed**: `toToolName('analytics.query')` is `'analytics_query'`, so a hand-typed wire-name helper can go. `ToolTier` now names `'write'` beside `'read'` and `'approval'`.
 - **`llms.cost` takes `readStreamTextUsage(event.totalUsage)` as it is.** Delete a `{ cachedInputTokens: usage.cacheReadTokens, cacheWriteTokens }` remap before it.
+
+The chat-panel helpers below replace state that chat clients derived by hand from the session. Keep only the sentences and the markup.
+
+- **`readTurnView` / `view` and `respondToApproval`** (`better-mastra/client`; `view` on Vue `useChatSession` and `useChatThread`, React `useChatSession`). Replaces the derived state of a turn wrapper: an `isWorking` flag, the queued text, a "stopped at the tool budget" check, "is this the newest answer", `respondToApproval`, the "Thinking…" list status, a lookup of the pending approval's input, and the switch from a failed turn to a message. `respondToApproval(approvalId, approved, reason?)` takes the id of the approval the dialog showed and returns false, sending nothing, when the view no longer shows it, so pass `view.pendingApproval.approvalId` from the moment the dialog opened. Show a `server-error`'s `message` as it is: it is only ever the sentence the server's stream ended with. Pass a check for a part you draw as progress (such as an activity list) as `showsProgress`. A Vue client that still switches threads by hand moves to `useChatThread` (0.11.0) at the same time.
+- **`useChatComposer`** (`better-mastra/vue`, `better-mastra/react`). Replaces a `watch(restoredDraft)`, `onSubmit` and `canSend`. A client that never read `restoredDraft` lost a message the turn handed back; the composer puts it back when the field is empty. Text now queues while a turn runs, where a client that disabled Send for the whole turn did not.
+- **`toolPartStatus` and `fold(parts, { busy, waiting, last })`** (`better-mastra/client`). Replaces a hand-written part state and the `working`/`failed` summary of a group of tool steps. A card that treats `input-available` as running shows a spinner for ever on a call the turn never ran (the 0.10.0 check); `toolPartStatus` reads it as `failed` once the turn is no longer busy, and as `waiting` while it waits for the user. Pass the view (`toolPartStatus(part, view)`), not only `{ busy, waiting }`: it carries `changeMarks`, so an approval the server no longer has reads `failed` instead of `waiting`.
+- **`describeToolInput`** (`better-mastra/client`) flattens an approval's input to `{ key, value }` lines, clipped, with `omit` for keys like `request_id`. A list of text or numbers reads `a, b`; other lists and objects read as JSON.
+- **`humanizeToolName`** (`better-mastra/client`) turns `docs_search` into "Search docs" with `{ namespaceSeparator: '_' }`, keeps the names in `withoutNamespace` as they are, and without options only splits camelCase and underscores.
+- **`useDictationField`** (`better-mastra/dictation/vue`, `better-mastra/dictation/react`). Replaces a dictation button's field binding: the typed prefix, the dictated tail, the cancel-on-change watch and `toggle`.
+
+**Type changes in the chat clients.** These break only code that builds the types by hand, such as test doubles:
+
+- Vue's `ChatSessionRefs` and `ChatThreadRefs`, and React's `ChatSessionState`, now require `view` and `respondToApproval`. A fixture typed as one of them adds both (`view: computed(() => readTurnView(…))` or `readTurnView(…)`, and `respondToApproval: () => false`), or is typed as a `Pick` of the fields the code under test reads.
+- `TurnView` holds `changeMarks`, and a `server-error` `TurnProblem` holds `error`. A hand-built one adds them (`new Map()`, `undefined`).
+- A `steps` item of `FoldedCards` holds `working` and `failed`. `ToolParts` still takes a `fold` of your own that leaves them out (it passes `false` and `0`), but code that types its own result as `FoldedCards` adds them.
+
+A Vue panel with all of them:
+
+```ts
+import { describeToolInput } from 'better-mastra/client'
+import { useDictationField } from 'better-mastra/dictation/vue'
+import { useChatComposer, useChatThread } from 'better-mastra/vue'
+
+const thread = useChatThread({
+	sessions,
+	threadId: () => store.activeThreadId,
+	load: (threadId) => api.getThread({ threadId }),
+	turnView: () => ({ reasoningVisible: store.showThinking })
+})
+const view = thread.view // busy, queued, problem, listStatus, thinking, pendingApproval, latestAssistantId
+const composer = useChatComposer(thread, {
+	files: () => attachments.parts.value,
+	uploading: () => attachments.isUploading.value
+})
+const dictation = useDictationField(composer.text, { locale, requestKey })
+
+function onSubmit() {
+	if (composer.submit()) attachments.reset()
+}
+
+const approvalLines = computed(() => describeToolInput(view.value.pendingApproval?.input))
+const isMessageWorking = (message: UIMessage) =>
+	view.value.busy && view.value.latestAssistantId === message.id
+```
+
+In React (and React Native), `useChatSession(session, { turnView: { reasoningVisible: false } })` returns `view` and `respondToApproval`, and `useChatComposer(state)` returns `{ text, setText, canSend, submit }`.
 
 ## 0.11.0
 
