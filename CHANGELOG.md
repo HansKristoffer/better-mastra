@@ -2,6 +2,44 @@
 
 A release with a breaking or wiring change has upgrade notes in [UPGRADING.md](./UPGRADING.md), which ships beside this file: the removed exports with their replacements, the wiring as code, and a check for duplicate peers.
 
+## [0.12.0](https://github.com/HansKristoffer/better-mastra/compare/v0.11.0...v0.12.0) (2026-11-28)
+
+
+### ⚠ BREAKING CHANGES
+
+* **dictation:** default to Soniox stt-rt-v6, as v5 is removed on 2026-12-15
+
+### Features
+
+* **attachments:** add attachment draft store with React and Vue bindings ([dfb003c](https://github.com/HansKristoffer/better-mastra/commit/dfb003cced33dfb7f268ea81729c0f2a205ff51d))
+* **attachments:** add attachmentRefs url codec to protocol ([a7eabd1](https://github.com/HansKristoffer/better-mastra/commit/a7eabd126d141d10fe157b8904143cb4d78dab8f))
+* **attachments:** add better-mastra/attachments with defineChatAttachments ([f664b6a](https://github.com/HansKristoffer/better-mastra/commit/f664b6a45f88f39b54beed8ac582b8e2e13ca4c0))
+* **attachments:** files on chat messages, with better-mastra/attachments and a client draft ([828088b](https://github.com/HansKristoffer/better-mastra/commit/828088bad6f0698ae7e0fd72d00622c178bc164b))
+* **client:** describeToolInput and humanizeToolName ([5bf382f](https://github.com/HansKristoffer/better-mastra/commit/5bf382fbfccaec01b7bbb2d435d463ebbb06bcf0))
+* **client:** readTurnView, toolPartStatus and a step summary in fold ([91ce289](https://github.com/HansKristoffer/better-mastra/commit/91ce289d70940ac34406eedf8d1da9ae0c84c4fe))
+* **client:** turn view, composer, tool status and dictation field for chat clients ([29569ae](https://github.com/HansKristoffer/better-mastra/commit/29569ae5c2d8d62a86d384e019eeeee4b3306e5b))
+* **dictation:** useDictationField for Vue and React ([cc220dd](https://github.com/HansKristoffer/better-mastra/commit/cc220dd4c04cfd9d06ef454337e83dcbd4773508))
+* **embeddings:** input caps, token-budget batches, rejected-input bisect and budgeted, hedged queries ([42ca04c](https://github.com/HansKristoffer/better-mastra/commit/42ca04cdd5970a26634b2fc0dbebaa2d14cb0822))
+* **embeddings:** input caps, token-budget batches, rejected-input splitting and budgeted queries ([2c8834a](https://github.com/HansKristoffer/better-mastra/commit/2c8834a8cb9a3fe29a22fd87d4559fd99f338ce8))
+* **evals:** judge a case with caseJudge ([a22b1f7](https://github.com/HansKristoffer/better-mastra/commit/a22b1f74862e5a531642ac7d98281697cfdca117))
+* **evals:** take the registry's cost, a memory and a turn result in runEvalCase ([9645490](https://github.com/HansKristoffer/better-mastra/commit/96454903d10bf01c5f1ed107a40d1e51a9755327))
+* **hono:** parse the chat body with createChatRoute({ bodySchema }) ([970f29e](https://github.com/HansKristoffer/better-mastra/commit/970f29eb37011a443621370f1c9bd850dde4094d))
+* **mcp-relay:** add mcpResultText ([7a53923](https://github.com/HansKristoffer/better-mastra/commit/7a5392373754f7c2966d16ae225d3f0dc5e05a6d))
+* **mcp-relay:** add relayTools in better-mastra/mcp-relay/mastra ([dec1bce](https://github.com/HansKristoffer/better-mastra/commit/dec1bceb00c95b9e2ed2701cde11acd53d4eacbc))
+* **mcp-relay:** prune object hidden inputs, pass { tool }, retry once on 401 ([5557b1f](https://github.com/HansKristoffer/better-mastra/commit/5557b1f9df8b926f6f003919bf4523386827e26a))
+* **mcp-relay:** relayed MCP tools as agent tools, with pruned hidden inputs and a 401 retry ([9820bc3](https://github.com/HansKristoffer/better-mastra/commit/9820bc34571d2c0e98a1744238925b354ba04e2d))
+* **protocol:** add the thread wire schemas ([cdbcade](https://github.com/HansKristoffer/better-mastra/commit/cdbcade42405b4905211da1bbc5a83b15f90e2de))
+* **react:** turn view, respondToApproval, useChatComposer and step status in ToolParts ([29ef2d4](https://github.com/HansKristoffer/better-mastra/commit/29ef2d4fbff0a61b144a1739eb9d4687ba0e94f1))
+* **tools:** type toToolName, document the write tier and add clientActionToolSet ([9ea6d3a](https://github.com/HansKristoffer/better-mastra/commit/9ea6d3afd2ed93c5e9cc3a0efc1dabc574b9b5ce))
+* **turn:** add ownsThread to the thread handlers, deleteResourceThreads and a memory for sweepAbandonedRuns ([8c7d577](https://github.com/HansKristoffer/better-mastra/commit/8c7d57722840012ba3261e388b03cdd9ad0afacd))
+* **vue:** turn view, respondToApproval, useChatComposer and step status in ToolParts ([a718b17](https://github.com/HansKristoffer/better-mastra/commit/a718b1781cbec096f41fb5a12a20ce2dc221dc4e))
+
+
+### Bug Fixes
+
+* **dictation:** default to Soniox stt-rt-v6, as v5 is removed on 2026-12-15 ([f60f0cb](https://github.com/HansKristoffer/better-mastra/commit/f60f0cbf9cf13a1db0c91943c1bc61acae3720c1))
+* **evals:** count dry-run writes in noWrites without an isWrite ([8f9570c](https://github.com/HansKristoffer/better-mastra/commit/8f9570c71027e393083001926be8b9032677a4e7))
+
 ## [0.11.0](https://github.com/HansKristoffer/better-mastra/compare/v0.10.0...v0.11.0) (2026-11-23)
 
 
