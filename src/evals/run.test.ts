@@ -4,11 +4,16 @@ import { simulateReadableStream, type UIMessageChunk } from 'ai'
 import type { EvalCase } from './case.js'
 import {
 	EVAL_DRY_RUN_KEY,
+	type EvalCostInput,
 	type EvalTurnInput,
+	type EvalTurnResult,
 	mapWithConcurrency,
 	runEvalCase,
+	toEvalUsage,
 	withEvalDryRun
 } from './run.js'
+import type { LlmRegistry } from '../models/registry.js'
+import type { ChatTurnResult } from '../turn/runChatTurn.js'
 
 type Page = { path: string }
 
@@ -178,6 +183,131 @@ describe('running an eval case', () => {
 		expect(trace.turns).toHaveLength(1)
 		expect(trace.turns[0]?.error).toBe('provider down')
 		expect(trace.turns[0]?.costUsd).toBe(0)
+	})
+
+	test("takes the registry's cost as it is and prices each report at the model under evaluation", async () => {
+		const priced: Parameters<LlmRegistry['cost']>[0][] = []
+		const cost: LlmRegistry['cost'] = async (input) => {
+			priced.push(input)
+			return { usd: 0.25, estimated: true }
+		}
+		const trace = await runEvalCase({
+			case: { ...testCase, turns: ['Show me my open deals'] },
+			modelId: 'anthropic-direct/claude-haiku-5-5',
+			cost,
+			runTurn: ({ reportUsage }) => {
+				reportUsage(
+					toEvalUsage({
+						totalUsage: {
+							inputTokens: 100,
+							outputTokens: 10,
+							inputTokenDetails: {
+								noCacheTokens: 30,
+								cacheReadTokens: 60,
+								cacheWriteTokens: 10
+							}
+						},
+						steps: [{ step: 1 }]
+					})
+				)
+				return stream(text('t', 'Two.'))
+			}
+		})
+
+		expect(priced).toEqual([
+			expect.objectContaining({
+				modelId: 'anthropic-direct/claude-haiku-5-5',
+				steps: [{ step: 1 }],
+				usage: {
+					inputTokens: 100,
+					outputTokens: 10,
+					cacheReadTokens: 60,
+					cacheWriteTokens: 10
+				}
+			})
+		])
+		expect(trace.turns[0]).toEqual(
+			expect.objectContaining({
+				inputTokens: 100,
+				cacheReadTokens: 60,
+				cacheWriteTokens: 10,
+				costUsd: 0.25
+			})
+		)
+	})
+
+	test('hands cost a report without steps with null steps and the model under evaluation', async () => {
+		const priced: EvalCostInput[] = []
+		await runEvalCase({
+			case: { ...testCase, turns: ['Show me my open deals'] },
+			modelId: 'test/model',
+			cost: (usage) => {
+				priced.push(usage)
+				return usage.steps ? 1 : 0
+			},
+			runTurn: ({ reportUsage }) => {
+				reportUsage({ inputTokens: 5, outputTokens: 1 })
+				return stream(text('t', 'Two.'))
+			}
+		})
+
+		expect(priced).toEqual([
+			expect.objectContaining({ modelId: 'test/model', steps: null })
+		])
+	})
+
+	test('a refused turn result fails the turn with its code', async () => {
+		const trace = await runEvalCase({
+			case: testCase,
+			modelId: 'test/model',
+			runTurn: () => ({ kind: 'refused', code: 'usage_limited' })
+		})
+
+		expect(trace.turns).toHaveLength(1)
+		expect(trace.turns[0]?.error).toBe('The turn was refused: usage_limited')
+	})
+
+	test('a streamed turn result is read like a stream', async () => {
+		const trace = await runEvalCase({
+			case: { ...testCase, turns: ['Show me my open deals'] },
+			modelId: 'test/model',
+			runTurn: () => ({ kind: 'stream', stream: stream(text('t', 'Two.')) })
+		})
+
+		expect(trace.turns[0]?.replyText).toBe('Two.')
+	})
+
+	test('a memory as cleanup has the thread deleted, and a failed delete does not fail the case', async () => {
+		const deleted: string[] = []
+		let threadId = ''
+		const trace = await runEvalCase({
+			case: { ...testCase, turns: ['Show me my open deals'] },
+			modelId: 'test/model',
+			cleanup: {
+				deleteThread: async (id) => {
+					deleted.push(id)
+					throw new Error('storage down')
+				}
+			},
+			runTurn: (input) => {
+				threadId = input.threadId
+				return stream(text('t', 'Two.'))
+			}
+		})
+
+		expect(deleted).toEqual([threadId])
+		expect(trace.turns[0]?.replyText).toBe('Two.')
+	})
+})
+
+test("runChatTurn's result is a turn result as it is", () => {
+	const asTurnResult = (result: ChatTurnResult): EvalTurnResult => result
+	expect(asTurnResult).toBeFunction()
+})
+
+test('toEvalUsage reports no tokens for a run that reported none', () => {
+	expect(toEvalUsage({ totalUsage: undefined, steps: [] })).toEqual({
+		steps: []
 	})
 })
 

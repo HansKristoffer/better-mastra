@@ -537,6 +537,23 @@ bunx --bun better-mastra-evals --suite smoke --model google/gemini-3.5-flash --m
 
 Several `--model` flags print a model comparison; `--compare` diffs against a saved report.
 
+`runEvalCase` runs one case through an app that already serves `runChatTurn`, with no adapters of your own:
+
+```ts
+run: (testCase, { modelId }) =>
+	runEvalCase({
+		case: testCase,
+		modelId,
+		cost: llms.cost, // the registry's, as it is
+		cleanup: memory, // deletes the thread; a delete that fails is left to the retention sweep
+		runTurn: ({ threadId, messages, abortSignal, reportUsage }) =>
+			runChatTurn(request, { ...deps, sinks: { usage: (event) => reportUsage(toEvalUsage(event)) } })
+		// a `ChatTurnResult` as it is: a refusal fails the turn with its code
+	})
+```
+
+`toEvalUsage` names no model, so each report is priced as the model under evaluation even when the plan still names the production one.
+
 `checkTrace` (the default `check`) counts a call as a write for `expect: { noWrites: true }` when it was held for approval or answered with the dry-run marker, which every tool that is not tier `read` returns in an eval run. Pass `isWrite` for the client actions that edit something; it adds to those, it does not replace them.
 
 For Mastra's own `runEvals` and dataset experiments:
