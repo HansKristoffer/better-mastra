@@ -16,7 +16,7 @@ Each name must appear on one line. With npm, `npm ls @mastra/core zod ai` shows 
 
 ## 0.12.0
 
-No export was removed or renamed, and no existing union requires new switch cases. Dictation moves to the Soniox model that keeps working after 2026-12-15, one eval check now catches writes it used to miss, and `createMcpRelay` sends only the fields a tool declares for an object hidden input. New helpers replace glue the apps wrote by hand: eval adapters, thread schemas and route shorthands on the server, the turn view, composer, tool status and dictation field in the chat clients, a new `better-mastra/attachments` for files on chat messages, and `better-mastra/mcp-relay/mastra` for relayed MCP tools as agent tools.
+No export was removed or renamed, and no existing union requires new switch cases. Dictation moves to the Soniox model that keeps working after 2026-12-15, one eval check now catches writes it used to miss, and `createMcpRelay` sends only the fields a tool declares for an object hidden input. New helpers replace glue the apps wrote by hand: eval adapters, thread schemas and route shorthands on the server, the turn view, composer, tool status and dictation field in the chat clients, a new `better-mastra/attachments` for files on chat messages, and `better-mastra/mcp-relay/mastra` for relayed MCP tools as agent tools. `createEmbedder` gains opt-in input caps, token-budget batches, rejected-input splitting and budgeted, hedged queries.
 
 ### Default behaviour changes
 
@@ -29,6 +29,10 @@ No export was removed or renamed, and no existing union requires new switch case
 - **An object-valued hidden input sends only what the tool lists.** When a tool's input schema lists `properties` for a hidden input, `createMcpRelay` now sends only those properties of the object the `hiddenInputs` function returns, and drops undefined values. A nested object is cut down the same way, by its property's own schema. Before, it sent the whole object. A schema with `additionalProperties: true` (or a schema) still gets the whole object, and a value that is not an object (a string, an array) is sent as it is. Check: a relay whose `hiddenInputs` returns an object with fields the remote's schema does not list no longer sends them. If the remote needs them, it has to list them. A relay that passes no `hiddenInputs` sends exactly what it sent before.
 - **A hidden-input function gets a second argument, `{ tool }`.** This is the tool as the remote lists it, with the hidden input still in its schema. Existing one-argument functions keep working.
 - **`onUnauthorized(caller, { headers, signal })` is new and optional.** Without it, a 401 is a tool error, as before. It runs within the call's deadline: `signal` aborts once the call times out or its caller aborts, and the call stops waiting for it then.
+
+### Type changes
+
+- **`createEmbedder` options.** Options typed `Parameters<typeof createEmbedder>[0]` and passed to `createEmbedder<TContext>(…)` stop typechecking, because they may now hold `onRejectedInput`. Type them `EmbedderOptions<TContext>` instead.
 
 ### Worth adopting
 
@@ -101,6 +105,133 @@ const isMessageWorking = (message: UIMessage) =>
 ```
 
 In React (and React Native), `useChatSession(session, { turnView: { reasoningVisible: false } })` returns `view` and `respondToApproval`, and `useChatComposer(state)` returns `{ text, setText, canSend, submit }`.
+
+**Embedder hardening.** `createEmbedder` from `better-mastra/embeddings` now does what an app's own RAG embedding file did around `embed` and `embedMany`: `maxInputChars` or `maxInputBytes`, `batchTokenBudget`, `onRejectedInput: { kind: 'null', retryChars }` with `isRejectedInput`, `telemetry`, `queryTimeoutMs`, `embedQuery(value, context, { budgetMs, hedgeAfterMs })` resolving `null` past the budget, `embedMany(values, context, { abortSignal })` and `hasCachedQuery(value)`. The README's Embeddings section has each one.
+
+An app that wraps `embed`/`embedMany` itself keeps its model ids, dimensions, distance thresholds and any local development embedding, and hands the rest to one embedder. Here `lib/embedding.ts` keeps its exports (`embedTexts`, `embedQuery`, `hasCachedQueryVector`), so callers and tests that spy on them don't change:
+
+```ts
+// lib/embedding.ts: an app that wrapped embed and embedMany itself
+import { createOpenAI } from '@ai-sdk/openai'
+import { createEmbedder } from 'better-mastra/embeddings'
+
+// EMBEDDING_DIMENSIONS, the model ids, relatedDistance, closeDistance,
+// currentEmbeddingModel and localEmbedding stay as they are.
+
+const QUERY_EMBEDDING_BUDGET_MS = 450
+const QUERY_HEDGE_AFTER_MS = 200
+
+function createOpenAiEmbedder(apiKey: string) {
+	return createEmbedder({
+		model: createOpenAI({ apiKey }).embeddingModel(OPENAI_MODEL),
+		providerOptions: { openai: { dimensions: EMBEDDING_DIMENSIONS } },
+		dimensions: EMBEDDING_DIMENSIONS,
+		maxInputChars: 16_000,
+		batchSize: EMBEDDING_BATCH_SIZE,
+		batchTokenBudget: { tokens: 250_000, charsPerToken: 3 },
+		concurrency: 4,
+		onRejectedInput: { kind: 'null', retryChars: 4_000 },
+		// Document text is customer data: no inputs or vectors in traces.
+		telemetry: { recordInputs: false, recordOutputs: false },
+		queryTimeoutMs: 10_000,
+		logger: createLogger({ scope: 'embedding' })
+	})
+}
+
+let embedder: ReturnType<typeof createOpenAiEmbedder> | undefined
+
+/** Read when used, as before, so tests can set the key per test. */
+function openAiEmbedder() {
+	const apiKey = getOptionalSecret('OPENAI_API_KEY')
+	if (!apiKey) return null
+	embedder ??= createOpenAiEmbedder(apiKey)
+	return embedder
+}
+
+export async function embedTexts(texts: string[], options: { signal?: AbortSignal } = {}) {
+	const openAi = openAiEmbedder()
+	if (!openAi) return { model: LOCAL_MODEL_ID, vectors: texts.map(localEmbedding) }
+	const vectors = await openAi.embedMany(texts, undefined, {
+		...(options.signal && { abortSignal: options.signal })
+	})
+	return { model: OPENAI_MODEL_ID, vectors }
+}
+
+export async function embedQuery(text: string, options: { timeoutMs?: number } = {}) {
+	const openAi = openAiEmbedder()
+	if (!openAi) return { model: LOCAL_MODEL_ID, vector: localEmbedding(text) }
+	const budgetMs = options.timeoutMs ?? QUERY_EMBEDDING_BUDGET_MS
+	const result = await openAi.embedQuery(text, undefined, {
+		budgetMs,
+		// A second request only helps a search that is still waiting when it goes out.
+		...(budgetMs > QUERY_HEDGE_AFTER_MS && { hedgeAfterMs: QUERY_HEDGE_AFTER_MS })
+	})
+	return result ? { model: OPENAI_MODEL_ID, vector: result.embedding } : null
+}
+
+export function hasCachedQueryVector(text: string) {
+	return openAiEmbedder()?.hasCachedQuery(text) ?? true
+}
+```
+
+That deletes `requestBatches`, `embedBatch`, the `queryVectors` LRU and `queryVector`, `hedgedEmbedding`, `withinBudget`, the `openAiModel` memo and the constants that became options. About 230 lines go.
+
+An app that calls `embedMany` directly for indexing, with its own input cap, batch loop, vector check and usage call, uses the embedder it already has for queries. Give the embedder the cap and a `usage` that bills by context. Query callers that register their own tokens pass no context, so nothing is counted twice:
+
+```ts
+// lib/embedding.ts: an app whose indexers called embedMany directly
+type EmbeddingContext = { organizationId: Id<'Organization'>; source: UsageSource }
+
+export const embedder = createEmbedder<EmbeddingContext>({
+	model: createOpenAI({ apiKey: getSecret('OPENAI_API_KEY') }).embedding(EMBEDDING_MODEL_ID),
+	cache: {
+		get: (key) => redis.get(key),
+		set: (key, value, ttlSeconds) => redis.setex(key, ttlSeconds, value)
+	},
+	cachePrefix: 'qemb',
+	dimensions: EMBEDDING_DIMENSIONS,
+	// Was capEmbeddingInput: a token covers at least one UTF-8 byte.
+	maxInputBytes: 8_000,
+	usage: ({ tokens, context }) => {
+		if (context) void recordEmbeddingUsage({ ...context, tokens })
+	},
+	logger
+})
+
+export function embedQuery(input: { value: string }) {
+	return embedder.embedQuery(input.value)
+}
+```
+
+```ts
+// an indexer
+import { embedder } from '../../../lib/ai/openai-embedding'
+
+function embedTexts(input: { organizationId: Id<'Organization'>; texts: string[] }) {
+	return embedder.embedMany(input.texts, {
+		organizationId: input.organizationId,
+		source: 'document-index'
+	})
+}
+```
+
+```ts
+// another indexer, in its batch loop
+const embeddings = await embedder.embedMany(
+	batch.map((entry) => entry.text),
+	{ organizationId: input.organizationId, source: 'record-index' }
+)
+```
+
+That deletes `EMBED_BATCH_SIZE`, `EMBED_CONCURRENCY`, the batch loop with `pMap`, the `embedMany`, `openai` and `capEmbeddingInput` imports, the vector length check (`dimensions` throws the same way) and the usage call in each indexer. The defaults (100 inputs a request, 3 at once) are the ones the indexer used. A search that calls `embed` itself can call `embedder.embedQuery(semanticQuery, { organizationId, source: 'search' })` instead of `embed`, and gets the query cache. Once nothing else imports `capEmbeddingInput`, delete it and its test.
+
+**Check afterwards.**
+
+- A test that spies `ai.embedMany` or stubs `fetch` per input count now sees the embedder's requests: the same batches, and with `onRejectedInput` the same halving order (the batch, each half, the input alone, the input cut short).
+- With `onRejectedInput: { kind: 'null' }`, only a 400 that speaks of the input, its tokens or its length splits the batch (`isRejectedEmbeddingInput`). Any other 400 throws, as does a batch whose every input is rejected, so a job that sent bad options fails instead of storing `null` for every input. If your provider's rejection reads otherwise, pass `isRejectedInput`, and check that one oversized input still comes back `null`. A spy on the module export may not reach the library's own import. Spy on `embedder.embedMany`, or give the embedder a `MockEmbeddingModelV4` from `ai/test`.
+- Query vectors are cached under the query with case and whitespace normalised, kept 5 minutes in memory (500 entries) in front of the shared cache, if any.
+- Queries keep the AI SDK's default retries. A failed query under `budgetMs` logs `Query embedding failed` through `logger` and resolves `null`; a request aborted by `queryTimeoutMs` logs the same way.
+- Usage arrives when the request ends, also for a query whose caller stopped waiting. A hedged query reports the winning request's tokens; the aborted one is billed by the provider but not reported.
 
 ### Adopting attachments
 
