@@ -5,6 +5,7 @@
  * the same in React Native: nothing here touches the DOM.
  */
 
+import type { FileUIPart } from 'ai'
 import {
 	type ComponentType,
 	createElement,
@@ -29,12 +30,17 @@ import type {
 	ChatSnapshot,
 	ScreenContextStack,
 	ScreenEntry,
-	ToolPart
+	ToolPart,
+	TurnView,
+	TurnViewOptions
 } from '../client/index.js'
 import {
 	DEFAULT_CHAT_THROTTLE_MS,
+	isChatTurnBusy,
 	nextRevealLength,
+	pendingApproval,
 	REVEAL_STEP_MS,
+	readTurnView,
 	throttleChatSubscribe
 } from '../client/index.js'
 
@@ -43,11 +49,26 @@ import {
 export interface UseChatSessionOptions {
 	/** How often a streaming answer re-renders at most (default 40 ms); pass `0` for every change. Status and message-count changes always flush immediately. */
 	readonly throttleMs?: number
+	/** What `view` counts as progress, and whether the thread's stored page is loading. */
+	readonly turnView?: TurnViewOptions
 }
 
 export type ChatSessionState = ChatSnapshot &
-	ChatSessionSnapshot &
-	Pick<
+	ChatSessionSnapshot & {
+		/** The turn view (`readTurnView`): busy, queued, problem, list status, thinking, the waiting approval and the newest answer. */
+		readonly view: TurnView
+		/**
+		 * Answers the approval `view.pendingApproval` shows, by its id. False,
+		 * and nothing sent, when that approval no longer shows: the session
+		 * changed, or it was answered. A dialog passes the id it showed, so it
+		 * never answers another thread's approval. Keeps its identity.
+		 */
+		readonly respondToApproval: (
+			approvalId: string,
+			approved: boolean,
+			reason?: string
+		) => boolean
+	} & Pick<
 		ChatSession,
 		| 'send'
 		| 'stop'
@@ -77,16 +98,60 @@ export type CardComponents<S extends CardSchemas> = {
 	}>
 }
 
+/** A run of steps as a `fold` of the app's own may give it, without `working` and `failed`. */
+type WithOptionalSummary<Item> = Item extends { readonly kind: 'steps' }
+	? Omit<Item, 'working' | 'failed'> & {
+			readonly working?: boolean
+			readonly failed?: number
+		}
+	: Item
+
+/** What `ToolParts` reads of a registry: `createCardRegistry`'s, or the app's own `fold`. */
+export interface FoldsToolParts<S extends CardSchemas> {
+	readonly fold: (
+		parts: readonly ToolPart[],
+		options?: Parameters<CardRegistry<S>['fold']>[1]
+	) => readonly WithOptionalSummary<
+		ReturnType<CardRegistry<S>['fold']>[number]
+	>[]
+}
+
 export interface ToolPartsProps<S extends CardSchemas> {
 	/** Neighbouring tool parts of one message, such as a `tools` block of `toMessageBlocks`. */
 	readonly parts: readonly ToolPart[]
-	readonly registry: CardRegistry<S>
+	readonly registry: FoldsToolParts<S>
 	readonly cards: CardComponents<S>
 	/** Wraps each run of steps, such as an activity list; the steps draw one after another when left out. */
 	readonly Steps?: ComponentType<{
 		readonly cards: readonly Card<S>[]
 		readonly children?: ReactNode
+		/** The turn is busy and a step runs, or the run ends the message (`last`). */
+		readonly working: boolean
+		/** How many steps failed. */
+		readonly failed: number
 	}>
+	/** The turn view's `busy`: each run of steps gets `working` and `failed` (`fold`). */
+	readonly busy?: boolean
+	/** The turn view's `waiting`. */
+	readonly waiting?: boolean
+	/** These parts end the message, so the last run of steps stays `working` while busy. */
+	readonly last?: boolean
+}
+
+export interface UseChatComposerOptions {
+	/** The files the next message carries, such as finished uploads. */
+	readonly files?: () => readonly FileUIPart[]
+	/** An upload is running: nothing can be sent until it ends. */
+	readonly uploading?: () => boolean
+}
+
+export interface ChatComposer {
+	readonly text: string
+	readonly setText: (text: string) => void
+	/** Send is enabled: there is text or a file, no upload runs, and a message with files does not have to wait for a busy turn. */
+	readonly canSend: boolean
+	/** Sends the text and files, or queues the text while the turn runs, and clears the text. False when nothing went out: the composer keeps it. */
+	readonly submit: () => boolean
 }
 
 // HOOKS
@@ -120,9 +185,43 @@ export function useChatSession(
 		session.resumeStream()
 	}, [session])
 
+	const reasoningVisible = options.turnView?.reasoningVisible
+	const showsProgress = options.turnView?.showsProgress
+	const loading = options.turnView?.loading
+	const view = useMemo(
+		() =>
+			readTurnView(snapshot, chat, {
+				...(reasoningVisible === undefined ? {} : { reasoningVisible }),
+				...(showsProgress === undefined ? {} : { showsProgress }),
+				...(loading === undefined ? {} : { loading })
+			}),
+		[snapshot, chat, reasoningVisible, showsProgress, loading]
+	)
+	const respondToApproval = useCallback(
+		(approvalId: string, approved: boolean, reason?: string): boolean => {
+			const shown = pendingApproval(
+				session.getSnapshot().turn,
+				session.chat.getSnapshot().messages
+			)
+
+			if (shown?.approvalId !== approvalId) return false
+
+			session.answerApproval({
+				approvalId,
+				approved,
+				...(reason === undefined ? {} : { reason })
+			})
+
+			return true
+		},
+		[session]
+	)
+
 	return {
 		...chat,
 		...snapshot,
+		view,
+		respondToApproval,
 		send: session.send,
 		stop: session.stop,
 		tryAgain: session.tryAgain,
@@ -133,6 +232,69 @@ export function useChatSession(
 		showStored: session.showStored,
 		resumeStream: session.resumeStream
 	}
+}
+
+/**
+ * A composer bound to a chat session: its text, whether Send is enabled, and
+ * `submit`. A message the turn hands back (`restoredDraft`) returns to the
+ * text once, unless the user has typed something else. A message with files
+ * never queues, and nothing goes out while an upload runs. Reset the
+ * attachments when `submit` returns true.
+ */
+export function useChatComposer(
+	state: Pick<
+		ChatSessionState,
+		'send' | 'turn' | 'restoredDraft' | 'clearRestoredDraft'
+	>,
+	options: UseChatComposerOptions = {}
+): ChatComposer {
+	const [text, setTextState] = useState('')
+	const latest = useRef({ text, state, options })
+	latest.current = { text, state, options }
+	// The held message applied last, so a replayed effect (StrictMode) does not apply it again.
+	const applied = useRef<number | undefined>(undefined)
+	const { restoredDraft, clearRestoredDraft } = state
+
+	// The ref follows at once, so `setText(x); submit()` in one handler sends x.
+	const setText = useCallback((next: string) => {
+		latest.current = { ...latest.current, text: next }
+		setTextState(next)
+	}, [])
+
+	useEffect(() => {
+		if (restoredDraft === undefined) return
+		if (applied.current === restoredDraft.sequence) return
+
+		applied.current = restoredDraft.sequence
+
+		if (latest.current.text.trim() === '') {
+			latest.current = { ...latest.current, text: restoredDraft.text }
+		}
+		setTextState((current) =>
+			current.trim() === '' ? restoredDraft.text : current
+		)
+		clearRestoredDraft(restoredDraft.sequence)
+	}, [restoredDraft, clearRestoredDraft])
+
+	const submit = useCallback((): boolean => {
+		const current = latest.current
+
+		if (!canSendWith(current.text, current.state, current.options)) {
+			return false
+		}
+
+		const files = current.options.files?.() ?? []
+		const sent = current.state.send(
+			current.text,
+			files.length > 0 ? { files } : undefined
+		)
+
+		if (sent) setText('')
+
+		return sent
+	}, [setText])
+
+	return { text, setText, canSend: canSendWith(text, state, options), submit }
 }
 
 /**
@@ -224,24 +386,42 @@ export function ToolParts<S extends CardSchemas>({
 	parts,
 	registry,
 	cards,
-	Steps
+	Steps,
+	busy,
+	waiting,
+	last = false
 }: ToolPartsProps<S>): ReactNode {
 	return createElement(
 		Fragment,
 		null,
-		registry.fold(parts).map((item) => {
-			if (item.kind === 'card') {
-				return drawCard(item.key, item.card, cards)
-			}
+		registry
+			.fold(parts, {
+				...(busy === undefined ? {} : { busy }),
+				...(waiting === undefined ? {} : { waiting }),
+				last
+			})
+			.map((item) => {
+				if (item.kind === 'card') {
+					return drawCard(item.key, item.card, cards)
+				}
 
-			const drawn = item.cards.map((card) =>
-				drawCard(card.part.toolCallId, card, cards)
-			)
+				const drawn = item.cards.map((card) =>
+					drawCard(card.part.toolCallId, card, cards)
+				)
 
-			return Steps === undefined
-				? createElement(Fragment, { key: item.key }, drawn)
-				: createElement(Steps, { key: item.key, cards: item.cards }, drawn)
-		})
+				return Steps === undefined
+					? createElement(Fragment, { key: item.key }, drawn)
+					: createElement(
+							Steps,
+							{
+								key: item.key,
+								cards: item.cards,
+								working: item.working ?? false,
+								failed: item.failed ?? 0
+							},
+							drawn
+						)
+			})
 	)
 }
 
@@ -264,6 +444,20 @@ function drawCard<S extends CardSchemas>(
 	}>
 
 	return createElement(component, { key, card })
+}
+
+function canSendWith(
+	text: string,
+	state: Pick<ChatSessionState, 'turn'>,
+	options: UseChatComposerOptions
+): boolean {
+	if (options.uploading?.() === true) return false
+
+	const hasFiles = (options.files?.() ?? []).length > 0
+	// A message with files cannot be held while the turn runs.
+	if (hasFiles && isChatTurnBusy(state.turn)) return false
+
+	return hasFiles || text.trim() !== ''
 }
 
 function useMountEffect(effect: EffectCallback): void {

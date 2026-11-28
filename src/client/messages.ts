@@ -14,7 +14,7 @@ import {
 	isToolUIPart,
 	type UIMessage
 } from 'ai'
-import { typedSwitch } from 'hanzio'
+import { typedSwitch, typedSwitchGroup } from 'hanzio'
 
 import {
 	ANSWER_COMPLETE_PART,
@@ -28,6 +28,7 @@ import {
 	USER_MESSAGE_PART
 } from '../protocol/index.js'
 import { readSuspendedRun } from './pending.js'
+import type { ChangeMark } from './turn.js'
 
 export {
 	ANSWER_COMPLETE_PART,
@@ -77,6 +78,28 @@ export type RichMessageBlock =
 			readonly key: string
 			readonly part: FileUIPart
 	  }
+
+/** What a tool card says about its call. */
+export type ToolPartStatus =
+	'running' | 'waiting' | 'done' | 'failed' | 'declined'
+
+export interface ToolPartStatusOptions {
+	/** The turn is busy (`isChatTurnBusy`, or the turn view's `busy`): a call without a result may still run. */
+	readonly busy: boolean
+	/**
+	 * The turn waits for the user (the turn view's `waiting`): a call without a
+	 * result runs once they answer, such as a suspended run or a call queued
+	 * behind an approval.
+	 */
+	readonly waiting?: boolean
+	/**
+	 * What became of each change that stopped waiting without an answer, by
+	 * tool call id (the session's `changeMarks`, or the turn view's): an
+	 * approval the server no longer has reads `failed`, one the user moved on
+	 * from `declined`, instead of `waiting` for ever.
+	 */
+	readonly changeMarks?: ReadonlyMap<string, ChangeMark>
+}
 
 export interface ToMessageBlocksOptions {
 	/** Include reasoning blocks (`kind: 'reasoning'`). Default `false`. */
@@ -179,6 +202,48 @@ export function toMessageBlocks(
 	}
 
 	return blocks
+}
+
+/**
+ * What a tool part's card says: `running` without a result while the turn is
+ * busy, `waiting` for the user's approval (or, with `waiting`, for their
+ * answer), `done`, `declined`, or `failed`. A call still without a result once
+ * the turn has ended never ran, as when the answer was cut off at the
+ * output-token limit, so it is `failed` rather than a spinner that turns for
+ * ever. A change the session marked (`changeMarks`) reads `failed` when it
+ * expired and `declined` when the user moved on. Pass the turn view:
+ * `toolPartStatus(part, view)`.
+ */
+export function toolPartStatus(
+	part: ToolPart,
+	options: ToolPartStatusOptions
+): ToolPartStatus {
+	const mark = options.changeMarks?.get(part.toolCallId)
+
+	if (mark !== undefined && !isFinishedState(part.state)) {
+		return mark === 'movedOn' ? 'declined' : 'failed'
+	}
+
+	return typedSwitch(part.state, {
+		'output-available': () => 'done' as const,
+		'output-error': () => 'failed' as const,
+		'output-denied': () => 'declined' as const,
+		'approval-requested': () => 'waiting' as const,
+		...typedSwitchGroup(
+			part.state,
+			['input-streaming', 'input-available', 'approval-responded'],
+			(): ToolPartStatus =>
+				options.busy ? 'running' : options.waiting ? 'waiting' : 'failed'
+		)
+	})
+}
+
+function isFinishedState(state: ToolPart['state']): boolean {
+	return (
+		state === 'output-available' ||
+		state === 'output-error' ||
+		state === 'output-denied'
+	)
 }
 
 /**

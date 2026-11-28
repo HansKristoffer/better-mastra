@@ -9,7 +9,11 @@
 import { getToolName } from 'ai'
 import type { z } from 'zod'
 
-import type { ToolPart } from './messages.js'
+import {
+	type ToolPart,
+	type ToolPartStatusOptions,
+	toolPartStatus
+} from './messages.js'
 
 // TYPES
 
@@ -61,9 +65,22 @@ export interface CardRegistry<S extends CardSchemas> {
 	/**
 	 * Neighbouring tool parts in order, each run of adjacent steps folded into
 	 * one `steps` group, even a run of one, so a run keeps its key as it grows.
-	 * Silent tools draw nothing and never split a run.
+	 * Silent tools draw nothing and never split a run. Pass the turn view (and
+	 * `last`) for each group's `working` and `failed`.
 	 */
-	readonly fold: (parts: readonly ToolPart[]) => FoldedCards<S>
+	readonly fold: (
+		parts: readonly ToolPart[],
+		options?: FoldOptions
+	) => FoldedCards<S>
+}
+
+export interface FoldOptions extends Partial<ToolPartStatusOptions> {
+	/**
+	 * These parts end the message, so a run of steps at their end stays
+	 * `working` while the turn is busy: between two steps nothing runs, but the
+	 * model is deciding what to do next, and closing the list there flickers.
+	 */
+	readonly last?: boolean
 }
 
 export type FoldedCards<S extends CardSchemas> = readonly (
@@ -72,6 +89,10 @@ export type FoldedCards<S extends CardSchemas> = readonly (
 			readonly kind: 'steps'
 			readonly key: string
 			readonly cards: readonly Card<S>[]
+			/** The turn is busy and a step runs, or the run ends the message (`last`): an activity list says "Working on it". Always false without `busy`. */
+			readonly working: boolean
+			/** How many steps failed (`toolPartStatus`). Without `busy`, a step without a result counts as running. */
+			readonly failed: number
 	  }
 )[]
 
@@ -161,11 +182,22 @@ export function createCardRegistry<const S extends CardSchemas>(
 	return {
 		resolve,
 		isStep,
-		fold: (parts) => {
+		fold: (parts, options = {}) => {
 			const folded: (
 				| { kind: 'card'; key: string; card: Card<S> }
-				| { kind: 'steps'; key: string; cards: Card<S>[] }
+				| {
+						kind: 'steps'
+						key: string
+						cards: Card<S>[]
+						working: boolean
+						failed: number
+				  }
 			)[] = []
+			const busy = options.busy === true
+			const status = {
+				busy: options.busy ?? true,
+				waiting: options.waiting ?? false
+			}
 
 			for (const part of parts) {
 				const card = resolve(part)
@@ -181,8 +213,26 @@ export function createCardRegistry<const S extends CardSchemas>(
 				} else if (previous?.kind === 'steps') {
 					previous.cards.push(card)
 				} else {
-					folded.push({ kind: 'steps', key: part.toolCallId, cards: [card] })
+					folded.push({
+						kind: 'steps',
+						key: part.toolCallId,
+						cards: [card],
+						working: false,
+						failed: 0
+					})
 				}
+			}
+
+			for (const [index, item] of folded.entries()) {
+				if (item.kind !== 'steps') continue
+
+				const statuses = item.cards.map((card) =>
+					toolPartStatus(card.part, status)
+				)
+				const endsMessage = options.last === true && index === folded.length - 1
+
+				item.working = busy && (endsMessage || statuses.includes('running'))
+				item.failed = statuses.filter((entry) => entry === 'failed').length
 			}
 
 			return folded
