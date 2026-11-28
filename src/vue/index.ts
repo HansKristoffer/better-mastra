@@ -4,7 +4,7 @@
  * the streaming word reveal, and the tool cards of a message.
  */
 
-import type { UIMessage } from 'ai'
+import type { FileUIPart, UIMessage } from 'ai'
 import {
 	type Component,
 	type ComputedRef,
@@ -20,6 +20,7 @@ import {
 	onMounted,
 	onScopeDispose,
 	type PropType,
+	type Ref,
 	type ShallowRef,
 	shallowRef,
 	toValue,
@@ -34,16 +35,21 @@ import type {
 	ChatSessionSnapshot,
 	ChatSessions,
 	ChatSnapshot,
+	PendingApproval,
 	PendingChange,
 	ScreenContextStack,
 	ScreenEntry,
-	ToolPart
+	ToolPart,
+	TurnView,
+	TurnViewOptions
 } from '../client/index.js'
 import {
 	DEFAULT_CHAT_THROTTLE_MS,
+	isChatTurnBusy,
 	nextRevealLength,
 	pendingApproval,
 	REVEAL_STEP_MS,
+	readTurnView,
 	throttleChatSubscribe
 } from '../client/index.js'
 
@@ -52,6 +58,8 @@ import {
 export interface UseChatSessionOptions {
 	/** How often a streaming answer updates the refs at most (default 40 ms); pass `0` for every change. Status and message-count changes always flush immediately. */
 	readonly throttleMs?: number
+	/** What `view` counts as progress, read reactively: `() => ({ reasoningVisible: settings.showThinking })`. */
+	readonly turnView?: MaybeRefOrGetter<TurnViewOptions | undefined>
 }
 
 export interface ChatSessionRefs extends Pick<
@@ -76,6 +84,19 @@ export interface ChatSessionRefs extends Pick<
 		ChatSessionSnapshot['replySuggestions']
 	>
 	readonly answerComplete: ComputedRef<ChatSessionSnapshot['answerComplete']>
+	/** The turn view (`readTurnView`): busy, queued, problem, list status, thinking, the waiting approval and the newest answer. */
+	readonly view: ComputedRef<TurnView>
+	/**
+	 * Answers the approval `view.pendingApproval` shows, by its id. False, and
+	 * nothing sent, when that approval no longer shows: the thread switched,
+	 * or it was answered. A dialog passes the id it showed, so it never
+	 * answers another thread's approval.
+	 */
+	readonly respondToApproval: (
+		approvalId: string,
+		approved: boolean,
+		reason?: string
+	) => boolean
 }
 
 export interface LoadedChatThread {
@@ -96,11 +117,8 @@ export interface UseChatThreadOptions extends UseChatSessionOptions {
 export interface ChatThreadRefs extends ChatSessionRefs {
 	readonly threadId: ComputedRef<string>
 	readonly session: ComputedRef<ChatSession>
-	/** The first waiting approval of the active thread's turn, or `null` when none waits. */
-	readonly pendingApproval: ComputedRef<Extract<
-		PendingChange,
-		{ kind: 'approval' }
-	> | null>
+	/** The first waiting approval of the active thread's turn, with its tool's input, or `null` when none waits. */
+	readonly pendingApproval: ComputedRef<PendingApproval | null>
 	readonly loading: ComputedRef<boolean>
 	readonly loadError: ComputedRef<unknown>
 	readonly reload: () => Promise<void>
@@ -111,12 +129,52 @@ export type CardComponents<S extends CardSchemas> = {
 	readonly [K in Exclude<Card<S>['kind'], 'silent'>]: Component
 }
 
+/** A run of steps as a `fold` of the app's own may give it, without `working` and `failed`. */
+type WithOptionalSummary<Item> = Item extends { readonly kind: 'steps' }
+	? Omit<Item, 'working' | 'failed'> & {
+			readonly working?: boolean
+			readonly failed?: number
+		}
+	: Item
+
+/** What `ToolParts` reads of a registry: `createCardRegistry`'s, or the app's own `fold`. */
+export interface FoldsToolParts<S extends CardSchemas> {
+	readonly fold: (
+		parts: readonly ToolPart[],
+		options?: Parameters<CardRegistry<S>['fold']>[1]
+	) => readonly WithOptionalSummary<
+		ReturnType<CardRegistry<S>['fold']>[number]
+	>[]
+}
+
 export interface ToolPartsProps<S extends CardSchemas> {
 	readonly parts: readonly ToolPart[]
-	readonly registry: Pick<CardRegistry<S>, 'fold'>
+	readonly registry: FoldsToolParts<S>
 	readonly cards: CardComponents<S>
-	/** Wraps each run of steps, such as an activity list; it gets the run as its `cards` prop. */
+	/** Wraps each run of steps, such as an activity list; it gets the run as its `cards` prop, with `working` and `failed`. */
 	readonly steps?: Component
+	/** The turn view's `busy`: each run of steps gets `working` and `failed` props (`fold`). */
+	readonly busy?: boolean
+	/** The turn view's `waiting`. */
+	readonly waiting?: boolean
+	/** These parts end the message, so the last run of steps stays `working` while busy. */
+	readonly last?: boolean
+}
+
+export interface UseChatComposerOptions {
+	/** The files the next message carries, such as finished uploads. Read reactively. */
+	readonly files?: () => readonly FileUIPart[]
+	/** An upload is running: nothing can be sent until it ends. Read reactively. */
+	readonly uploading?: () => boolean
+}
+
+export interface ChatComposerRefs {
+	/** The composer's text, for `v-model`. */
+	readonly text: Ref<string>
+	/** Send is enabled: there is text or a file, no upload runs, and a message with files does not have to wait for a busy turn. */
+	readonly canSend: ComputedRef<boolean>
+	/** Sends the text and files, or queues the text while the turn runs, and clears the text. False when nothing went out: the composer keeps it. */
+	readonly submit: () => boolean
 }
 
 // COMPOSABLES
@@ -187,6 +245,11 @@ export function useChatSession(
 		changeMarks: computed(() => snapshot.value.changeMarks),
 		replySuggestions: computed(() => snapshot.value.replySuggestions),
 		answerComplete: computed(() => snapshot.value.answerComplete),
+		view: computed(() =>
+			readTurnView(snapshot.value, chat.value, toValue(options.turnView))
+		),
+		respondToApproval: (approvalId, approved, reason) =>
+			respondToApproval(current(), approvalId, approved, reason),
 		send: (...args) => current().send(...args),
 		stop: () => current().stop(),
 		tryAgain: () => current().tryAgain(),
@@ -286,15 +349,77 @@ export function useChatThread(options: UseChatThreadOptions): ChatThreadRefs {
 		})
 	}
 
+	const view = computed(() =>
+		readTurnView(
+			{ turn: refs.turn.value, changeMarks: refs.changeMarks.value },
+			{ messages: refs.messages.value, error: refs.error.value },
+			{ ...toValue(options.turnView), loading: loading.value }
+		)
+	)
+
 	return {
 		...refs,
 		threadId,
 		session,
-		pendingApproval: computed(() => pendingApproval(refs.turn.value)),
+		view,
+		pendingApproval: computed(() => view.value.pendingApproval),
 		loading: computed(() => loading.value),
 		loadError: computed(() => loadError.value),
 		reload
 	}
+}
+
+/**
+ * A composer bound to a chat session or thread: its text, whether Send is
+ * enabled, and `submit`. A message the turn hands back (`restoredDraft`)
+ * returns to the text once, unless the user has typed something else. A
+ * message with files never queues, and nothing goes out while an upload runs.
+ * Reset the attachments when `submit` returns true.
+ */
+export function useChatComposer(
+	thread: Pick<
+		ChatSessionRefs,
+		'send' | 'turn' | 'restoredDraft' | 'clearRestoredDraft'
+	>,
+	options: UseChatComposerOptions = {}
+): ChatComposerRefs {
+	const text = shallowRef('')
+	const files = () => options.files?.() ?? []
+	const canSend = computed(() => {
+		if (options.uploading?.() === true) return false
+
+		const hasFiles = files().length > 0
+		// A message with files cannot be held while the turn runs.
+		if (hasFiles && isChatTurnBusy(thread.turn.value)) return false
+
+		return hasFiles || text.value.trim() !== ''
+	})
+
+	watch(
+		thread.restoredDraft,
+		(draft) => {
+			if (draft === undefined) return
+			if (text.value.trim() === '') text.value = draft.text
+			thread.clearRestoredDraft(draft.sequence)
+		},
+		{ immediate: true }
+	)
+
+	const submit = (): boolean => {
+		if (!canSend.value) return false
+
+		const attached = files()
+		const sent = thread.send(
+			text.value,
+			attached.length > 0 ? { files: attached } : undefined
+		)
+
+		if (sent) text.value = ''
+
+		return sent
+	}
+
+	return { text, canSend, submit }
 }
 
 /**
@@ -406,18 +531,21 @@ const ToolPartsImpl = defineComponent({
 		parts: { type: Array as PropType<readonly ToolPart[]>, required: true },
 		/** Only `fold` is read, which every registry's narrower cards fit. */
 		registry: {
-			type: Object as PropType<Pick<CardRegistry<CardSchemas>, 'fold'>>,
+			type: Object as PropType<FoldsToolParts<CardSchemas>>,
 			required: true
 		},
 		cards: {
 			type: Object as PropType<CardComponents<CardSchemas>>,
 			required: true
 		},
-		/** Wraps each run of steps, such as an activity list; it gets the run as its `cards` prop. */
+		/** Wraps each run of steps, such as an activity list; it gets the run as its `cards` prop, with `working` and `failed`. */
 		steps: {
 			type: [Object, Function] as PropType<Component>,
 			default: undefined
-		}
+		},
+		busy: { type: Boolean, default: undefined },
+		waiting: { type: Boolean, default: undefined },
+		last: { type: Boolean, default: false }
 	},
 	setup(props) {
 		const drawCard = (card: Card<CardSchemas>) =>
@@ -431,17 +559,32 @@ const ToolPartsImpl = defineComponent({
 		return () =>
 			h(
 				Fragment,
-				props.registry.fold(props.parts).map((item) => {
-					if (item.kind === 'card') {
-						return drawCard(item.card)
-					}
+				props.registry
+					.fold(props.parts, {
+						...(props.busy === undefined ? {} : { busy: props.busy }),
+						...(props.waiting === undefined ? {} : { waiting: props.waiting }),
+						last: props.last
+					})
+					.map((item) => {
+						if (item.kind === 'card') {
+							return drawCard(item.card)
+						}
 
-					const drawn = item.cards.map(drawCard)
+						const drawn = item.cards.map(drawCard)
 
-					return props.steps === undefined
-						? h(Fragment, { key: item.key }, drawn)
-						: h(props.steps, { key: item.key, cards: item.cards }, () => drawn)
-				})
+						return props.steps === undefined
+							? h(Fragment, { key: item.key }, drawn)
+							: h(
+									props.steps,
+									{
+										key: item.key,
+										cards: item.cards,
+										working: item.working ?? false,
+										failed: item.failed ?? 0
+									},
+									() => drawn
+								)
+					})
 			)
 	}
 })
@@ -458,3 +601,25 @@ export const ToolParts = ToolPartsImpl as unknown as new <
 // FUNCTIONS
 
 let nextInstanceId = 0
+
+function respondToApproval(
+	session: ChatSession,
+	approvalId: string,
+	approved: boolean,
+	reason: string | undefined
+): boolean {
+	const shown = pendingApproval(
+		session.getSnapshot().turn,
+		session.chat.getSnapshot().messages
+	)
+
+	if (shown?.approvalId !== approvalId) return false
+
+	session.answerApproval({
+		approvalId,
+		approved,
+		...(reason === undefined ? {} : { reason })
+	})
+
+	return true
+}
