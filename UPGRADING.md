@@ -21,9 +21,36 @@ No export was removed or renamed, and no existing union requires new switch case
 ### Default behaviour changes
 
 - **Dictation uses Soniox `stt-rt-v6`.** `SONIOX_DEFAULT_MODEL`, and so `issueSonioxTemporaryKey` without a `model`, moved from `stt-rt-v5` to `stt-rt-v6`, because Soniox removes v5 on 2026-12-15. The websocket config is unchanged. If you pinned `model: 'stt-rt-v5'` or kept your own constant for it, drop it. Check afterwards: dictate one sentence in each language you hint, and confirm the transcript still arrives word by word.
+- **An eval `cost` gets a `modelId` in its first argument.** `runEvalCase` now hands `cost` the report with `modelId` set to the model under evaluation when the report names none, where it was `undefined`, and adds `usage` (the token totals) and `steps` (`null` when the report has none), the fields `llms.cost` reads. A `cost` that read `usage.modelId ?? modelId` prices as before. One that took a missing `usage.modelId` to mean "the model under evaluation" gets that model there now, and the second argument is unchanged.
 - **`noWrites` counts dry-run writes without an `isWrite`.** `expectationChecks` and `checkTrace` used to count only held approvals as writes unless the app passed `isWrite`, so a case with `expect: { noWrites: true }` passed while the model called a write tool. A call whose output is the dry-run marker (`isDryRunResult(call.output)`, which every `defineTool` tool that is not tier `read` returns in an eval run) now always counts as a write, and the app's `isWrite` adds to it instead of replacing it.
 
   **Check afterwards.** Run the suites that hold `noWrites` cases. A case that starts failing with `changes nothing: wrote with <tool>` was passing wrongly before: the model wrote. Fix the prompt or the case, not the check. An `isWrite` that only restated `tier !== 'read'` for server tools can shrink to the client actions that edit something, such as a page action that saves a form.
+
+### Worth adopting
+
+- **Eval adapters in `runEvalCase`.** Replace a hand-written `cost` closure, the usage remap, the refusal check and the cleanup `.catch`:
+
+  ```ts
+  runEvalCase({
+  	cost: llms.cost, // the registry's `cost`, as it is
+  	cleanup: memory, // a failed delete is swallowed
+  	runTurn: async ({ reportUsage, ...input }) =>
+  		runMyChatTurn(/* … */, {
+  			sinks: { usage: (event) => reportUsage(toEvalUsage(event)) }
+  		}) // a ChatTurnResult as it is; a refusal fails the turn with its code
+  })
+  ```
+
+  `toEvalUsage` takes the library's usage event (`totalUsage`, `steps`). If your `sinks.usage` hands on your own record instead, pass it the library's event, or keep that one mapping.
+- **`caseJudge(judge, { buckets, context? })`** from `better-mastra/evals` builds the judge's task from the bucket prose, the expected tools and `expect.expectations`, which nothing read before: `judge: caseJudge(myJudge, { buckets, context: (testCase) => ({ organizationId: … }) })`. It replaces a hand-written task builder and judge wrapper in `evals.config.ts`. `caseTask` builds the same task for a judge called by hand.
+- **Thread wire schemas** in `better-mastra/protocol`: `listThreadsInputSchema`, `getThreadInputSchema`, `deleteThreadInputSchema`, `threadSummarySchema` and `pendingChangeSchema`. They replace hand-written list, get and delete inputs and a zod copy of `PendingChange`. Narrow the id with `.extend({ threadId: z.uuid() })`, change the `perPage` default with `.extend({ perPage: listThreadsInputSchema.shape.perPage.unwrap().default(30) })`, and keep a non-null title with `threadSummarySchema.extend({ title: z.string() })`.
+- **`createChatRoute({ bodySchema })`** in `better-mastra/hono` replaces `parseBody: (json) => parseChatTurnBody(mySchema, json)`. Type such options `ChatRouteSchemaOptions`; `ChatRouteOptions` stays the interface with `parseBody`, so an app's options interface that extends it still compiles.
+- **`threads.ownsThread(scope, threadId)`** on `createThreadHandlers({ resumable, … })` replaces the route's own `ownsThread({ memory, threadId, resumable, resourceId: … })`, so the caller-to-resource mapping lives in one place less: `ownsThread: (threadId, caller) => threads.ownsThread(scopeOf(caller), threadId)`. With `belongsTo`, a first turn still running before its thread is stored answers `undefined` (reconnect 204, stop `{ stopped: false }`) to every caller, its author too, because the live stream knows the resource and not who started it: on a resource several people share, another member must not reach it. Without `belongsTo` the stream's resource decides, as before.
+- **`deleteResourceThreads({ memory, resourceId, agent })`** in `better-mastra/turn` replaces a list-and-delete loop over a person's or an organization's threads. Pass the agent: a loop that calls plain `memory.deleteThread` leaves suspended-run snapshots, which can quote user data, behind. A delete that fails partway leaves the thread listed, so running it again finishes the purge.
+- **`sweepAbandonedRuns({ memory, olderThan, lock })`** replaces the `getStore('workflows')` lookup and a hand-written `withLock`.
+- **`clientActionToolSet(clientTools, { serverTools })`** in `better-mastra/tools` gives page actions their tiers (`'approval'` or `'page'`) and the approval list, and drops a page action whose name shadows a server tool.
+- **`toToolName` is typed**: `toToolName('analytics.query')` is `'analytics_query'`, so a hand-typed wire-name helper can go. `ToolTier` now names `'write'` beside `'read'` and `'approval'`.
+- **`llms.cost` takes `readStreamTextUsage(event.totalUsage)` as it is.** Delete a `{ cachedInputTokens: usage.cacheReadTokens, cacheWriteTokens }` remap before it.
 
 ## 0.11.0
 
