@@ -81,6 +81,10 @@
 			"types": "./dist/protocol/index.d.ts",
 			"import": "./dist/protocol/index.js"
 		},
+		"./attachments": {
+			"types": "./dist/attachments/index.d.ts",
+			"import": "./dist/attachments/index.js"
+		},
 		"./hono": {
 			"types": "./dist/hono/index.d.ts",
 			"import": "./dist/hono/index.js"
