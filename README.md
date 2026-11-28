@@ -537,6 +537,8 @@ bunx --bun better-mastra-evals --suite smoke --model google/gemini-3.5-flash --m
 
 Several `--model` flags print a model comparison; `--compare` diffs against a saved report.
 
+`checkTrace` (the default `check`) counts a call as a write for `expect: { noWrites: true }` when it was held for approval or answered with the dry-run marker, which every tool that is not tier `read` returns in an eval run. Pass `isWrite` for the client actions that edit something; it adds to those, it does not replace them.
+
 For Mastra's own `runEvals` and dataset experiments:
 
 - `createNoToolErrorsScorer()` scores 1 when no tool call failed. A call that waits for the user's approval is the answer's proposal, not a failure, which `checks.noToolErrors()` from `@mastra/evals` counts it as. `readRunOutput(output)` gives `failedCalls` and `waitingCalls` too.

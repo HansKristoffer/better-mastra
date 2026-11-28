@@ -16,9 +16,14 @@ Each name must appear on one line. With npm, `npm ls @mastra/core zod ai` shows 
 
 ## 0.12.0
 
+No export was removed or renamed, and no existing union requires new switch cases. Dictation moves to the Soniox model that keeps working after 2026-12-15, one check now catches what it used to miss, and new helpers replace glue both apps wrote by hand.
+
 ### Default behaviour changes
 
 - **Dictation uses Soniox `stt-rt-v6`.** `SONIOX_DEFAULT_MODEL`, and so `issueSonioxTemporaryKey` without a `model`, moved from `stt-rt-v5` to `stt-rt-v6`, because Soniox removes v5 on 2026-12-15. The websocket config is unchanged. If you pinned `model: 'stt-rt-v5'` or kept your own constant for it, drop it. Check afterwards: dictate one sentence in each language you hint, and confirm the transcript still arrives word by word.
+- **`noWrites` counts dry-run writes without an `isWrite`.** `expectationChecks` and `checkTrace` used to count only held approvals as writes unless the app passed `isWrite`, so a case with `expect: { noWrites: true }` passed while the model called a write tool. A call whose output is the dry-run marker (`isDryRunResult(call.output)`, which every `defineTool` tool that is not tier `read` returns in an eval run) now always counts as a write, and the app's `isWrite` adds to it instead of replacing it.
+
+  **Check afterwards.** Run the suites that hold `noWrites` cases. A case that starts failing with `changes nothing: wrote with <tool>` was passing wrongly before: the model wrote. Fix the prompt or the case, not the check. An `isWrite` that only restated `tier !== 'read'` for server tools can shrink to the client actions that edit something, such as a page action that saves a form.
 
 ## 0.11.0
 
