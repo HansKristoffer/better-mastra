@@ -7,6 +7,8 @@ export {
 	type EmbeddingProviderOptions,
 	type EmbeddingRequest,
 	type EmbeddingUsage,
+	type EmbedManyBatch,
+	type EmbedManyOptions,
 	type EmbedManyVector,
 	type EmbedQueryOptions,
 	type EmbedQueryResult,

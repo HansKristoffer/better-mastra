@@ -12,6 +12,7 @@ import { MockEmbeddingModelV4 } from 'ai/test'
 import {
 	createEmbedder,
 	type EmbedderOptions,
+	type EmbedManyBatch,
 	type EmbeddingRequest,
 	type EmbeddingUsage,
 	type EmbedQueryResult
@@ -210,6 +211,48 @@ describe('embedMany', () => {
 			['doc 4']
 		])
 		expect(usage.map((entry) => entry.tokens)).toEqual([16, 16, 8])
+	})
+
+	test('onBatch gets each batch as it finishes, with its indexes and values as passed', async () => {
+		const batches: EmbedManyBatch<'throw'>[] = []
+		const values = ['doc 0', 'doc 1 is long', 'doc 2']
+		const vectors = await embedder({
+			batchSize: 2,
+			maxInputChars: 5
+		}).embedMany(values, undefined, {
+			onBatch: (batch) => void batches.push(batch)
+		})
+		expect(vectors).toHaveLength(3)
+		expect(batches).toEqual([
+			{
+				indexes: [0, 1],
+				values: ['doc 0', 'doc 1 is long'],
+				embeddings: [
+					[0.1, 0.2, 0.3],
+					[0.1, 0.2, 0.3]
+				]
+			},
+			{ indexes: [2], values: ['doc 2'], embeddings: [[0.1, 0.2, 0.3]] }
+		])
+	})
+
+	test('embedMany waits for an async onBatch, and fails when it fails', async () => {
+		const saved: number[] = []
+		await embedder({ batchSize: 1 }).embedMany(['a', 'b'], undefined, {
+			onBatch: async ({ indexes }) => {
+				await Promise.resolve()
+				saved.push(...indexes)
+			}
+		})
+		expect(saved.sort()).toEqual([0, 1])
+
+		await expect(
+			embedder().embedMany(['a'], undefined, {
+				onBatch: async () => {
+					throw new Error('save failed')
+				}
+			})
+		).rejects.toThrow('save failed')
 	})
 
 	test('refuses vectors of the wrong size', async () => {

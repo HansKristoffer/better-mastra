@@ -674,6 +674,14 @@ Every option is opt-in; without them the embedder behaves as before.
   }
   ```
 
+- `embedMany(values, context, { onBatch })` calls `onBatch({ indexes, values, embeddings })` as each batch finishes, so an indexer can save batch by batch instead of holding every vector until the end. `indexes` say where the batch's inputs sit in `values`. An async `onBatch` is awaited, so saves share `concurrency`, and one that throws fails the call.
+
+  ```ts
+  await embedder.embedMany(chunks.map((chunk) => chunk.text), undefined, {
+  	onBatch: ({ indexes, embeddings }) => saveChunks(indexes.map((at, n) => ({ id: chunks[at].id, embedding: embeddings[n] })))
+  })
+  ```
+
 - Every vector the provider returns is checked: it must not be empty, must have `dimensions` values when that is set, and must hold only finite numbers. One that fails (a `NaN`, `Infinity` or a non-number) throws, as a failed request does.
 - `hasCachedQuery(value)` tells whether `embedQuery(value)` answers from this process, from a remembered vector or a request already in flight, so a search can plan for the round trip.
 

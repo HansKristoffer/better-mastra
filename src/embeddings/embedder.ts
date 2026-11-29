@@ -126,6 +126,26 @@ export type RejectedInputPolicy =
 export type EmbedManyVector<TRejected extends RejectedInputPolicy> =
 	TRejected extends 'throw' ? number[] : number[] | null
 
+/** One finished `embedMany` batch. */
+export type EmbedManyBatch<TRejected extends RejectedInputPolicy = 'throw'> = {
+	/** Where the batch's inputs sit in `values`. */
+	indexes: number[]
+	/** The batch's inputs as passed to `embedMany`, before the caps. */
+	values: string[]
+	embeddings: EmbedManyVector<TRejected>[]
+}
+
+export type EmbedManyOptions<TRejected extends RejectedInputPolicy = 'throw'> =
+	{
+		abortSignal?: AbortSignal
+		/**
+		 * Called as each batch finishes, so an indexer can save batch by batch.
+		 * Awaited before the batch counts as done, so saves share `concurrency`;
+		 * a save that throws fails the call.
+		 */
+		onBatch?: (batch: EmbedManyBatch<TRejected>) => void | Promise<void>
+	}
+
 export type EmbedderOptions<
 	TContext,
 	TRejected extends RejectedInputPolicy = 'throw'
@@ -605,14 +625,39 @@ export function createEmbedder<
 	async function embedMany(
 		values: readonly string[],
 		context?: TContext,
-		options: { abortSignal?: AbortSignal } = {}
+		options: EmbedManyOptions<TRejected> = {}
 	): Promise<EmbedManyVector<TRejected>[]> {
+		const { abortSignal, onBatch } = options
+		const batches = batchesOf(values.map(capped))
+		const starts: number[] = []
+		let start = 0
+		for (const batch of batches) {
+			starts.push(start)
+			start += batch.length
+		}
 		const results = await pMap(
-			batchesOf(values.map(capped)),
-			(batch) => embedBatch(batch, context, options.abortSignal, true),
+			batches,
+			async (batch, index) => {
+				const embeddings = (await embedBatch(
+					batch,
+					context,
+					abortSignal,
+					true
+				)) as EmbedManyVector<TRejected>[]
+				if (onBatch) {
+					const first = starts[index] ?? 0
+					const indexes = batch.map((_, offset) => first + offset)
+					await onBatch({
+						indexes,
+						values: indexes.map((at) => values[at] ?? ''),
+						embeddings
+					})
+				}
+				return embeddings
+			},
 			{ concurrency }
 		)
-		return results.flat() as EmbedManyVector<TRejected>[]
+		return results.flat()
 	}
 
 	/** Best-effort connection warm, so the first real query skips the handshake. */
