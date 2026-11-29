@@ -84,6 +84,25 @@ export interface FoldOptions extends Partial<ToolPartStatusOptions> {
 	readonly last?: boolean
 }
 
+export interface FoldToolPartsOptions extends FoldOptions {
+	/** Whether a part is a step, folded with its neighbours into one `steps` group. */
+	readonly isStep: (part: ToolPart) => boolean
+}
+
+/** `foldToolParts`'s groups: a `FoldedCards` of parts instead of cards. */
+export type FoldedToolParts = readonly (
+	| { readonly kind: 'part'; readonly key: string; readonly part: ToolPart }
+	| {
+			readonly kind: 'steps'
+			readonly key: string
+			readonly parts: readonly ToolPart[]
+			/** The turn is busy and a step runs, or the run ends the message (`last`). Always false without `busy`, and in an older answer than `latestAssistantId`. */
+			readonly working: boolean
+			/** How many steps failed (`toolPartStatus`). Without `busy`, a step without a result counts as running. */
+			readonly failed: number
+	  }
+)[]
+
 export type FoldedCards<S extends CardSchemas> = readonly (
 	| { readonly kind: 'card'; readonly key: string; readonly card: Card<S> }
 	| {
@@ -183,69 +202,87 @@ export function createCardRegistry<const S extends CardSchemas>(
 	return {
 		resolve,
 		isStep,
-		fold: (parts, options = {}) => {
-			const folded: (
-				| { kind: 'card'; key: string; card: Card<S> }
-				| {
-						kind: 'steps'
-						key: string
-						cards: Card<S>[]
-						working: boolean
-						failed: number
-				  }
-			)[] = []
-			const { last, ...given } = options
-			const status: ToolPartStatusOptions = {
-				...given,
-				busy: options.busy ?? true,
-				waiting: options.waiting ?? false
-			}
-			// The turn's `busy` speaks for the newest answer only.
-			const busy =
-				options.busy === true &&
-				(options.messageId === undefined ||
-					options.latestAssistantId === undefined ||
-					options.messageId === options.latestAssistantId)
+		fold: (parts, options = {}) =>
+			foldToolParts(
+				parts.filter((part) => resolve(part).kind !== 'silent'),
+				{ ...options, isStep: (part) => isStep(resolve(part)) }
+			).map((item) =>
+				item.kind === 'part'
+					? { kind: 'card', key: item.key, card: resolve(item.part) }
+					: {
+							kind: 'steps',
+							key: item.key,
+							cards: item.parts.map(resolve),
+							working: item.working,
+							failed: item.failed
+						}
+			)
+	}
+}
 
-			for (const part of parts) {
-				const card = resolve(part)
+/**
+ * Neighbouring tool parts in order, each run of adjacent steps folded into
+ * one `steps` group with its `working` and `failed`, the way a card
+ * registry's `fold` does, for an app without one. Leave out the parts that
+ * draw nothing first: they never split a run.
+ * `foldToolParts(parts, { isStep, ...view, messageId: message.id, last })`.
+ */
+export function foldToolParts(
+	parts: readonly ToolPart[],
+	options: FoldToolPartsOptions
+): FoldedToolParts {
+	const folded: (
+		| { kind: 'part'; key: string; part: ToolPart }
+		| {
+				kind: 'steps'
+				key: string
+				parts: ToolPart[]
+				working: boolean
+				failed: number
+		  }
+	)[] = []
+	const { isStep, last, ...given } = options
+	const status: ToolPartStatusOptions = {
+		...given,
+		busy: options.busy ?? true,
+		waiting: options.waiting ?? false
+	}
+	// The turn's `busy` speaks for the newest answer only.
+	const busy =
+		options.busy === true &&
+		(options.messageId === undefined ||
+			options.latestAssistantId === undefined ||
+			options.messageId === options.latestAssistantId)
 
-				if (card.kind === 'silent') {
-					continue
-				}
+	for (const part of parts) {
+		const previous = folded.at(-1)
 
-				const previous = folded.at(-1)
-
-				if (!isStep(card)) {
-					folded.push({ kind: 'card', key: part.toolCallId, card })
-				} else if (previous?.kind === 'steps') {
-					previous.cards.push(card)
-				} else {
-					folded.push({
-						kind: 'steps',
-						key: part.toolCallId,
-						cards: [card],
-						working: false,
-						failed: 0
-					})
-				}
-			}
-
-			for (const [index, item] of folded.entries()) {
-				if (item.kind !== 'steps') continue
-
-				const statuses = item.cards.map((card) =>
-					toolPartStatus(card.part, status)
-				)
-				const endsMessage = last === true && index === folded.length - 1
-
-				item.working = busy && (endsMessage || statuses.includes('running'))
-				item.failed = statuses.filter((entry) => entry === 'failed').length
-			}
-
-			return folded
+		if (!isStep(part)) {
+			folded.push({ kind: 'part', key: part.toolCallId, part })
+		} else if (previous?.kind === 'steps') {
+			previous.parts.push(part)
+		} else {
+			folded.push({
+				kind: 'steps',
+				key: part.toolCallId,
+				parts: [part],
+				working: false,
+				failed: 0
+			})
 		}
 	}
+
+	for (const [index, item] of folded.entries()) {
+		if (item.kind !== 'steps') continue
+
+		const statuses = item.parts.map((part) => toolPartStatus(part, status))
+		const endsMessage = last === true && index === folded.length - 1
+
+		item.working = busy && (endsMessage || statuses.includes('running'))
+		item.failed = statuses.filter((entry) => entry === 'failed').length
+	}
+
+	return folded
 }
 
 /**
