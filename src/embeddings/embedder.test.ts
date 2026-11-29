@@ -183,6 +183,34 @@ describe('embedMany', () => {
 			embedder({ dimensions: 1536 }).embedMany(['doc'])
 		).rejects.toThrow('Embedding has 3 dimensions, expected 1536')
 	})
+
+	test.each([
+		['NaN', Number.NaN],
+		['Infinity', Number.POSITIVE_INFINITY],
+		['a string', '0.2'],
+		['null', null]
+	])('refuses a vector holding %s', async (_, bad) => {
+		doEmbed.mockImplementationOnce(async ({ values }) => ({
+			embeddings: values.map(() => [0.1, bad as number, 0.3]),
+			usage: { tokens: 8 * values.length },
+			warnings: []
+		}))
+		await expect(embedder().embedMany(['doc'])).rejects.toThrow(
+			'Embedding value 1 is not a finite number'
+		)
+	})
+
+	test('refuses a query vector holding NaN', async () => {
+		doEmbed.mockImplementationOnce(async ({ values }) => ({
+			embeddings: values.map(() => [Number.NaN, 0.2, 0.3]),
+			usage: { tokens: 8 * values.length },
+			warnings: []
+		}))
+		await expect(embedder().embedQuery('nan query')).rejects.toThrow(
+			'Embedding value 0 is not a finite number'
+		)
+		expect(cacheSet).not.toHaveBeenCalled()
+	})
 })
 
 describe('input caps', () => {

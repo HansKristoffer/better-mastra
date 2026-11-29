@@ -309,6 +309,10 @@ export function createEmbedder<
 				`Embedding has ${vector.length} dimensions, expected ${input.dimensions ?? 'more than 0'}`
 			)
 		}
+		const bad = vector.findIndex((value) => !Number.isFinite(value))
+		if (bad !== -1) {
+			throw new Error(`Embedding value ${bad} is not a finite number`)
+		}
 		return vector
 	}
 
