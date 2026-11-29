@@ -14,6 +14,20 @@ bun pm ls --all | grep -E " (@mastra/core|zod|ai)@" | sed -E 's/^[^@a-z]*//' | s
 
 Each name must appear on one line. With npm, `npm ls @mastra/core zod ai` shows the same and which package pulled in a second copy. Fix a duplicate by moving your own dependency into the range in better-mastra's `peerDependencies`.
 
+## 0.13.0
+
+No export was removed or renamed, and no existing union requires new switch cases.
+
+### Worth adopting
+
+- **Pass the message to `toolPartStatus`.** The turn view's `busy` and `waiting` are about the newest answer, so a call cut off in an older answer (no result) read `running` while a new answer streamed. Pass the part's message and the newest answer's id, which the view already carries:
+
+  ```ts
+  toolPartStatus(part, { ...view, messageId: message.id })
+  ```
+
+  Check afterwards: send a message after an answer that was cut off mid-call. The old call reads `failed`, and the new answer's calls still read `running`.
+
 ## 0.12.0
 
 No export was removed or renamed, and no existing union requires new switch cases. Dictation moves to the Soniox model that keeps working after 2026-12-15, one eval check now catches writes it used to miss, and `createMcpRelay` sends only the fields a tool declares for an object hidden input. New helpers replace glue the apps wrote by hand: eval adapters, thread schemas and route shorthands on the server, the turn view, composer, tool status and dictation field in the chat clients, a new `better-mastra/attachments` for files on chat messages, and `better-mastra/mcp-relay/mastra` for relayed MCP tools as agent tools. `createEmbedder` gains opt-in input caps, token-budget batches, rejected-input splitting and budgeted, hedged queries.

@@ -84,14 +84,26 @@ export type ToolPartStatus =
 	'running' | 'waiting' | 'done' | 'failed' | 'declined'
 
 export interface ToolPartStatusOptions {
-	/** The turn is busy (`isChatTurnBusy`, or the turn view's `busy`): a call without a result may still run. */
+	/**
+	 * The turn is busy (`isChatTurnBusy`, or the turn view's `busy`): a call
+	 * without a result may still run. It speaks for the newest answer, not the
+	 * whole thread: pass `messageId` so an older answer's calls ignore it.
+	 */
 	readonly busy: boolean
 	/**
 	 * The turn waits for the user (the turn view's `waiting`): a call without a
 	 * result runs once they answer, such as a suspended run or a call queued
-	 * behind an approval.
+	 * behind an approval. Like `busy`, it speaks for the newest answer.
 	 */
 	readonly waiting?: boolean
+	/**
+	 * The message the part is in. With `latestAssistantId`, a part of another
+	 * message ignores `busy` and `waiting`: a call it left without a result was
+	 * cut off, so it is `failed` while a new answer streams.
+	 */
+	readonly messageId?: string | undefined
+	/** The newest assistant message (the turn view's `latestAssistantId`): `busy` and `waiting` speak for it alone. */
+	readonly latestAssistantId?: string | undefined
 	/**
 	 * What became of each change that stopped waiting without an answer, by
 	 * tool call id (the session's `changeMarks`, or the turn view's): an
@@ -211,8 +223,11 @@ export function toMessageBlocks(
  * the turn has ended never ran, as when the answer was cut off at the
  * output-token limit, so it is `failed` rather than a spinner that turns for
  * ever. A change the session marked (`changeMarks`) reads `failed` when it
- * expired and `declined` when the user moved on. Pass the turn view:
- * `toolPartStatus(part, view)`.
+ * expired and `declined` when the user moved on. Pass the turn view and the
+ * part's message: `toolPartStatus(part, { ...view, messageId: message.id })`.
+ * The turn's `busy` and `waiting` are about the newest answer, so without
+ * `messageId` a call cut off in an older answer reads `running` while a new
+ * one streams.
  */
 export function toolPartStatus(
 	part: ToolPart,
@@ -232,10 +247,23 @@ export function toolPartStatus(
 		...typedSwitchGroup(
 			part.state,
 			['input-streaming', 'input-available', 'approval-responded'],
-			(): ToolPartStatus =>
-				options.busy ? 'running' : options.waiting ? 'waiting' : 'failed'
+			(): ToolPartStatus => {
+				if (!isTurnMessage(options)) return 'failed'
+				return options.busy ? 'running' : options.waiting ? 'waiting' : 'failed'
+			}
 		)
 	})
+}
+
+/** Whether the turn's `busy` and `waiting` speak for the part's message: only the newest answer runs. */
+function isTurnMessage(
+	options: Pick<ToolPartStatusOptions, 'messageId' | 'latestAssistantId'>
+): boolean {
+	return (
+		options.messageId === undefined ||
+		options.latestAssistantId === undefined ||
+		options.messageId === options.latestAssistantId
+	)
 }
 
 function isFinishedState(state: ToolPart['state']): boolean {
