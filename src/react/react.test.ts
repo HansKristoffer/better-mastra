@@ -1,6 +1,11 @@
 import { GlobalRegistrator } from '@happy-dom/global-registrator'
 import { afterAll, describe, expect, mock, test } from 'bun:test'
-import { createUIMessageStreamResponse, type FileUIPart } from 'ai'
+import {
+	createUIMessageStreamResponse,
+	type FileUIPart,
+	isToolUIPart,
+	type UIMessageChunk
+} from 'ai'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { z } from 'zod'
@@ -40,6 +45,8 @@ const {
 } = await import('./index.js')
 
 afterAll(() => GlobalRegistrator.unregister())
+
+const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
 describe('useChatSession', () => {
 	test('renders the turn and the messages as the answer streams in', async () => {
@@ -84,6 +91,57 @@ describe('useChatSession', () => {
 			'assistant'
 		])
 		expect(result.current.send).toBe(send)
+	})
+
+	test('gives a tool part a new object when its result arrives, so its card draws again', async () => {
+		let controller!: ReadableStreamDefaultController<UIMessageChunk>
+		const session = createChatSession({
+			threadId: 'thread-1',
+			transport: {
+				api: 'https://api.test/chat',
+				fetch: async () =>
+					createUIMessageStreamResponse({
+						stream: new ReadableStream({
+							start(streamController) {
+								controller = streamController
+								controller.enqueue({ type: 'start', messageId: 'a1' })
+								controller.enqueue({
+									type: 'tool-input-available',
+									toolCallId: 'c1',
+									toolName: 'listTasks',
+									input: {}
+								})
+							}
+						})
+					})
+			}
+		})
+		const { result } = renderHook(() => useChatSession(session))
+		const toolPart = () =>
+			result.current.messages.at(-1)?.parts.find(isToolUIPart)
+
+		await act(async () => {
+			result.current.send('Which tasks are open?')
+			await wait(60)
+		})
+
+		const running = toolPart()
+
+		expect(running?.state).toBe('input-available')
+
+		await act(async () => {
+			controller.enqueue({
+				type: 'tool-output-available',
+				toolCallId: 'c1',
+				output: { count: 2 }
+			})
+			await wait(60)
+		})
+
+		expect(toolPart()?.state).toBe('output-available')
+		expect(toolPart()).not.toBe(running)
+
+		controller.close()
 	})
 
 	test('renders cleanly under React SSR without throwing for missing getServerSnapshot', () => {
