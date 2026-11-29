@@ -10,11 +10,13 @@ import type { z } from 'zod'
  * The app's schema is `chatTurnBodySchema` with zod's own `omit` and
  * `extend`: without `threadId` where the server derives the thread, with its
  * own fields, a cap on `messages`, or `resume` typed by its own data.
+ * Its `refine` checks, async ones too, refuse the body as well.
  */
 export async function parseChatTurnBody<
 	TBody extends { messages: readonly UIMessage[] }
 >(schema: z.ZodType<TBody>, json: unknown): Promise<TBody | undefined> {
-	const parsed = schema.safeParse(json)
+	// Async, so an app's async `refine` runs instead of throwing.
+	const parsed = await schema.safeParseAsync(json)
 
 	if (!parsed.success) return undefined
 

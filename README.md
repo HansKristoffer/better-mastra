@@ -102,7 +102,17 @@ const bodySchema = chatTurnBodySchema
 parseBody: (json) => parseChatTurnBody(bodySchema, json) // undefined answers 400
 ```
 
-`createChatRoute({ bodySchema })` is the same as that `parseBody`.
+`createChatRoute({ bodySchema })` is the same as that `parseBody`. Put the app's own checks on the schema with zod's `refine`, async ones too. A body that fails one answers 400:
+
+```ts
+const bodySchema = chatTurnBodySchema.refine((body) =>
+	body.messages.every((message) =>
+		message.parts.every((part) => part.type !== 'file' || part.mediaType === 'image/png')
+	)
+) // only PNG screenshots may be attached
+```
+
+The check runs before the AI SDK checks the parts, so read a part's fields as untrusted. A check that needs the caller belongs in `parseBody`.
 
 `defineChatErrors` gives an app its own refusal codes beside the built-in ones:
 
