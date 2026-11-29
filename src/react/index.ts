@@ -27,6 +27,7 @@ import type {
 	Card,
 	CardRegistry,
 	CardSchemas,
+	ChangeMark,
 	ChatSession,
 	ChatSessionSnapshot,
 	ChatSnapshot,
@@ -138,6 +139,12 @@ export interface ToolPartsProps<S extends CardSchemas> {
 	readonly busy?: boolean
 	/** The turn view's `waiting`. */
 	readonly waiting?: boolean
+	/** The turn view's `changeMarks`: a step the session marked counts as `toolPartStatus` reads it. */
+	readonly changeMarks?: ReadonlyMap<string, ChangeMark>
+	/** The id of the message these parts are in. With `latestAssistantId`, an older answer ignores `busy` and `waiting`. */
+	readonly messageId?: string | undefined
+	/** The turn view's `latestAssistantId`. */
+	readonly latestAssistantId?: string | undefined
 	/** These parts end the message, so the last run of steps stays `working` while busy. */
 	readonly last?: boolean
 }
@@ -147,14 +154,20 @@ export interface UseChatComposerOptions {
 	readonly files?: () => readonly FileUIPart[]
 	/** An upload is running: nothing can be sent until it ends. */
 	readonly uploading?: () => boolean
+	/**
+	 * Text queues while the turn runs and goes out when it ends (default
+	 * `true`). With `false`, Send stays disabled until the turn ends and the
+	 * text stays in the field.
+	 */
+	readonly queue?: boolean
 }
 
 export interface ChatComposer {
 	readonly text: string
 	readonly setText: (text: string) => void
-	/** Send is enabled: there is text or a file, no upload runs, and a message with files does not have to wait for a busy turn. */
+	/** Send is enabled: there is text or a file, no upload runs, and a message with files (or any message, with `queue: false`) does not have to wait for a busy turn. */
 	readonly canSend: boolean
-	/** Sends the text and files, or queues the text while the turn runs, and clears the text. False when nothing went out: the composer keeps it. */
+	/** Sends the text and files, or queues the text while the turn runs (unless `queue` is false), and clears the text. False when nothing went out: the composer keeps it. */
 	readonly submit: () => boolean
 }
 
@@ -242,8 +255,8 @@ export function useChatSession(
  * A composer bound to a chat session: its text, whether Send is enabled, and
  * `submit`. A message the turn hands back (`restoredDraft`) returns to the
  * text once, unless the user has typed something else. A message with files
- * never queues, and nothing goes out while an upload runs. Reset the
- * attachments when `submit` returns true.
+ * never queues, nor any message with `queue: false`, and nothing goes out
+ * while an upload runs. Reset the attachments when `submit` returns true.
  */
 export function useChatComposer(
 	state: Pick<
@@ -431,6 +444,9 @@ export function ToolParts<S extends CardSchemas>({
 	Steps,
 	busy,
 	waiting,
+	changeMarks,
+	messageId,
+	latestAssistantId,
 	last = false
 }: ToolPartsProps<S>): ReactNode {
 	return createElement(
@@ -440,6 +456,9 @@ export function ToolParts<S extends CardSchemas>({
 			.fold(parts, {
 				...(busy === undefined ? {} : { busy }),
 				...(waiting === undefined ? {} : { waiting }),
+				...(changeMarks === undefined ? {} : { changeMarks }),
+				messageId,
+				latestAssistantId,
 				last
 			})
 			.map((item) => {
@@ -496,8 +515,10 @@ function canSendWith(
 	if (options.uploading?.() === true) return false
 
 	const hasFiles = (options.files?.() ?? []).length > 0
-	// A message with files cannot be held while the turn runs.
-	if (hasFiles && isChatTurnBusy(state.turn)) return false
+	// A message with files cannot be held while the turn runs, nor any with `queue: false`.
+	if ((hasFiles || options.queue === false) && isChatTurnBusy(state.turn)) {
+		return false
+	}
 
 	return hasFiles || text.trim() !== ''
 }

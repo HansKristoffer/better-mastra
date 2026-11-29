@@ -18,6 +18,7 @@ import {
 	type RestoredDraft,
 	type ToolPart
 } from '../client/index.js'
+import type { ToolPartsProps } from './index.js'
 
 // happy-dom brings its own streams; the AI SDK pipes Bun's.
 const native = {
@@ -373,6 +374,41 @@ describe('useChatComposer', () => {
 		expect(send).toHaveBeenCalledWith('Og så?', { files: [file] })
 		expect(result.current.text).toBe('')
 	})
+
+	test('with queue false, holds the text in the field until the turn ends', () => {
+		const send = mock((_text: string) => true)
+		const { result, rerender } = renderHook(
+			({ turn = { kind: 'idle' } }: ReturnType<typeof props>) =>
+				useChatComposer(
+					{
+						turn,
+						restoredDraft: undefined,
+						send,
+						clearRestoredDraft: () => {}
+					},
+					{ queue: false }
+				),
+			{ initialProps: props({ turn: busy }) }
+		)
+
+		act(() => result.current.setText('Og så?'))
+
+		expect(result.current.canSend).toBe(false)
+		expect(result.current.submit()).toBe(false)
+		expect(send).not.toHaveBeenCalled()
+		expect(result.current.text).toBe('Og så?')
+
+		rerender(props())
+
+		expect(result.current.canSend).toBe(true)
+		let sent = false
+		act(() => {
+			sent = result.current.submit()
+		})
+
+		expect(sent).toBe(true)
+		expect(send).toHaveBeenCalledWith('Og så?', undefined)
+	})
 })
 
 describe('useScreenContext', () => {
@@ -489,6 +525,46 @@ describe('ToolParts', () => {
 
 		expect(render(true)).toBe('<p>true:1</p>')
 		expect(render(false)).toBe('<p>false:2</p>')
+	})
+
+	test('reads change marks and an older answer the way toolPartStatus does', () => {
+		const registry = createCardRegistry({
+			schemas: {},
+			toolCard: () => undefined
+		})
+		const part = (toolCallId: string, state: string) =>
+			({
+				type: 'dynamic-tool',
+				toolName: 'search',
+				toolCallId,
+				state,
+				input: {}
+			}) as ToolPart
+		const render = (props: Partial<ToolPartsProps<Record<never, never>>>) =>
+			renderToStaticMarkup(
+				createElement(ToolParts<Record<never, never>>, {
+					parts: [
+						part('s1', 'approval-requested'),
+						part('s2', 'input-available')
+					],
+					registry,
+					cards: { generic: () => null },
+					Steps: ({ working, failed }) =>
+						createElement('p', null, `${working}:${failed}`),
+					...props
+				})
+			)
+
+		expect(render({ busy: true })).toBe('<p>true:0</p>')
+		expect(
+			render({ busy: true, changeMarks: new Map([['s1', 'expired']]) })
+		).toBe('<p>true:1</p>')
+		expect(
+			render({ busy: true, messageId: 'a1', latestAssistantId: 'a2' })
+		).toBe('<p>false:1</p>')
+		expect(
+			render({ busy: true, messageId: 'a2', latestAssistantId: 'a2' })
+		).toBe('<p>true:0</p>')
 	})
 
 	test("takes an app's own fold that leaves out working and failed", () => {

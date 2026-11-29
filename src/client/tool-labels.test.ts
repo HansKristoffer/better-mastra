@@ -3,6 +3,22 @@ import { describe, expect, test } from 'bun:test'
 import { describeToolInput, humanizeToolName } from './tool-labels'
 
 describe('describeToolInput', () => {
+	test('gives every field, unclipped, with limit and maxLength Infinity', () => {
+		const input = Object.fromEntries(
+			Array.from({ length: 10 }, (_, index) => [
+				`field${index}`,
+				'x'.repeat(200)
+			])
+		)
+		const lines = describeToolInput(input, {
+			limit: Number.POSITIVE_INFINITY,
+			maxLength: Number.POSITIVE_INFINITY
+		})
+
+		expect(lines).toHaveLength(10)
+		expect(lines.every((line) => line.value.length === 200)).toBe(true)
+	})
+
 	test('gives one line per field with a value, in order', () => {
 		expect(
 			describeToolInput({

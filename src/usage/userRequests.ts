@@ -6,6 +6,7 @@
 
 import { createHmac } from 'node:crypto'
 import { raceAbort } from 'hanzio'
+import { createLuaScript, type RedisSend } from 'hanzio/redis'
 
 import type { ChatRefusal } from '../turn/types.js'
 
@@ -50,25 +51,53 @@ end
 return 1
 `
 
+// One script per client, so its SHA is loaded once rather than on every request.
+const admissionScripts = new WeakMap<
+	object,
+	(keys: readonly string[], args: readonly string[]) => Promise<unknown>
+>()
+
+function admissionScriptOf(client: object, send: RedisSend) {
+	let script = admissionScripts.get(client)
+
+	if (!script) {
+		// Called on the client: Bun's `send` is a method of the shared prototype.
+		script = createLuaScript(
+			(command, args) => send.call(client, command, args),
+			USER_REQUEST_ADMISSION_SCRIPT
+		)
+		admissionScripts.set(client, script)
+	}
+
+	return script
+}
+
 /**
  * Charges one request of `userId` against every window of `operation`, or
  * refuses it. No user id reaches Redis: the keys carry an HMAC of it under
  * `secret`, in one hash slot per user. Each operation counts on its own.
  *
- * Pass either `runScript` or a Redis adapter with `eval` (`bunRedis`,
- * `ioRedis`, `upstashRedis`).
+ * Pass either `runScript`, a Redis client with a raw `send` (Bun's
+ * `RedisClient`, hanzio's `createManagedRedis`), which runs the script by
+ * its SHA, or a Redis adapter with `eval` (`bunRedis`, `ioRedis`,
+ * `upstashRedis`).
  */
 export async function admitUserRequest(
 	input: (
 		| { readonly runScript: RunRedisScript; readonly redis?: undefined }
 		| {
-				readonly redis: {
-					eval?(
-						script: string,
-						keys: readonly string[],
-						args: readonly (string | number)[]
-					): Promise<unknown>
-				}
+				readonly redis:
+					| {
+							/** A raw command, as Bun's `RedisClient.send`. Runs the script by its SHA. */
+							send(command: string, args: string[]): Promise<unknown>
+					  }
+					| {
+							eval?(
+								script: string,
+								keys: readonly string[],
+								args: readonly (string | number)[]
+							): Promise<unknown>
+					  }
 				readonly runScript?: undefined
 		  }
 	) & {
@@ -91,15 +120,20 @@ export async function admitUserRequest(
 
 	const signal = AbortSignal.timeout(input.timeoutMs ?? 3_000)
 
+	const { redis } = input
 	const runScript: RunRedisScript =
 		input.runScript ??
 		((script, keys, args) => {
-			if (!input.redis?.eval) {
-				return Promise.reject(
-					new Error('admitUserRequest: redis adapter does not implement eval()')
-				)
+			// Before `eval`: Bun's `RedisClient` has both, its `eval` in another shape.
+			if (redis && 'send' in redis) {
+				return admissionScriptOf(redis, redis.send)(keys, args.map(String))
 			}
-			return input.redis.eval(script, keys, args)
+			if (redis?.eval) return redis.eval(script, keys, args)
+			return Promise.reject(
+				new Error(
+					'admitUserRequest: redis client implements neither send() nor eval()'
+				)
+			)
 		})
 
 	try {

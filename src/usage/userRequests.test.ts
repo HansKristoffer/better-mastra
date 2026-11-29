@@ -65,6 +65,82 @@ describe('admitUserRequest', () => {
 	})
 })
 
+describe('admitUserRequest over a raw send', () => {
+	const LIMITS = {
+		secret: 'secret',
+		keyPrefix: 'app:ai-usage',
+		operation: 'receipt',
+		userId: 'user-1',
+		windows: WINDOWS
+	} as const
+
+	function fakeRedis(reply: (command: string) => unknown) {
+		const commands: { command: string; args: string[] }[] = []
+		return {
+			commands,
+			send: async (command: string, args: string[]) => {
+				commands.push({ command, args })
+				return reply(command)
+			}
+		}
+	}
+
+	test('should send the script by SHA, loading it once per client', async () => {
+		// Given a client that knows the script once it is loaded
+		const redis = fakeRedis((command) => (command === 'SCRIPT' ? 'sha-1' : 1))
+
+		// When two requests are admitted through it
+		const first = await admitUserRequest({ redis, ...LIMITS })
+		const second = await admitUserRequest({ redis, ...LIMITS })
+
+		// Then the source goes out once, and each request by its SHA
+		expect([first, second]).toEqual([
+			{ kind: 'admitted' },
+			{ kind: 'admitted' }
+		])
+		expect(redis.commands.map(({ command }) => command)).toEqual([
+			'SCRIPT',
+			'EVALSHA',
+			'EVALSHA'
+		])
+		expect(redis.commands[1]?.args).toEqual([
+			'sha-1',
+			'2',
+			expect.stringMatching(/:receipt:minute$/),
+			expect.stringMatching(/:receipt:day$/),
+			'2',
+			'60',
+			'100',
+			'86400'
+		])
+	})
+
+	test('should send the source again when Redis has forgotten the script', async () => {
+		const redis = fakeRedis((command) => {
+			if (command === 'SCRIPT') return 'sha-1'
+			if (command === 'EVALSHA') throw new Error('NOSCRIPT No matching script')
+			return -42
+		})
+
+		const admission = await admitUserRequest({ redis, ...LIMITS })
+
+		expect(admission).toEqual({ kind: 'limited', retryAfterSeconds: 42 })
+		expect(redis.commands.at(-1)?.command).toBe('EVAL')
+	})
+
+	test('should be unavailable when the client does not answer in time', async () => {
+		const redis = { send: () => new Promise<never>(() => {}) }
+
+		const admission = await admitUserRequest({
+			redis,
+			...LIMITS,
+			timeoutMs: 10
+		})
+
+		expect(admission.kind).toBe('unavailable')
+	})
+})
+
 const url = process.env.REDIS_URL
 
 describe.skipIf(!url)('admitUserRequest on real Redis', () => {
@@ -103,6 +179,27 @@ describe.skipIf(!url)('admitUserRequest on real Redis', () => {
 		const refused = results[2] as { retryAfterSeconds: number }
 		expect(refused.retryAfterSeconds).toBeGreaterThan(0)
 		expect(refused.retryAfterSeconds).toBeLessThanOrEqual(60)
+	})
+
+	test("should run the script by its SHA over Bun's RedisClient as is", async () => {
+		const operation = `test-${crypto.randomUUID()}`
+		const once = () =>
+			admitUserRequest({
+				redis,
+				secret: 'secret',
+				keyPrefix: 'better-mastra-test',
+				operation,
+				userId: 'user-1',
+				windows: WINDOWS
+			})
+
+		const results = [await once(), await once(), await once()]
+
+		expect(results.map((result) => result.kind)).toEqual([
+			'admitted',
+			'admitted',
+			'limited'
+		])
 	})
 })
 

@@ -23,6 +23,7 @@ import {
 	readWaitingChanges,
 	rebuildPendingApprovals
 } from './pending'
+import { readTurnView } from './view'
 
 const user = (id: string, text = id): UIMessage => ({
 	id,
@@ -380,6 +381,48 @@ describe('toolPartStatus', () => {
 				changeMarks: new Map([['other', 'expired' as const]])
 			})
 		).toBe('waiting')
+	})
+
+	test('reads a call cut off in an older answer as failed while a new answer streams', () => {
+		const cutOff = tool('old', 'input-available') as ToolPart
+		const view = readTurnView(
+			{
+				turn: {
+					kind: 'streaming',
+					userTurn: {
+						queued: undefined,
+						retried: false,
+						followUps: 0,
+						answering: [],
+						resumedRunIds: [],
+						resume: undefined,
+						watching: false
+					}
+				}
+			},
+			{
+				messages: [
+					user('u1'),
+					assistant('a1', [cutOff]),
+					user('u2'),
+					assistant('a2', [tool('new', 'input-available')])
+				],
+				error: undefined
+			}
+		)
+
+		expect(toolPartStatus(cutOff, view)).toBe('running')
+		expect(toolPartStatus(cutOff, { ...view, messageId: 'a1' })).toBe('failed')
+		expect(
+			toolPartStatus(cutOff, { ...view, waiting: true, messageId: 'a1' })
+		).toBe('failed')
+		expect(
+			toolPartStatus(of('input-available'), { ...view, messageId: 'a2' })
+		).toBe('running')
+		// Without the newest answer's id, the turn speaks for every message.
+		expect(toolPartStatus(cutOff, { busy: true, messageId: 'a1' })).toBe(
+			'running'
+		)
 	})
 })
 

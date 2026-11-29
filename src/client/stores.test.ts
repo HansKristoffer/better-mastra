@@ -2,8 +2,8 @@ import { describe, expect, test } from 'bun:test'
 import { z } from 'zod'
 
 import { defineClientAction } from './actions'
-import { createCardRegistry } from './cards'
-import type { ToolPart } from './messages'
+import { createCardRegistry, foldToolParts } from './cards'
+import { type ToolPart, toolPartStatus } from './messages'
 import { createOptimisticRatings } from './ratings'
 import { createScreenContextStack } from './screen-context'
 
@@ -114,6 +114,28 @@ describe('createCardRegistry', () => {
 		])
 	})
 
+	test('counts a step the session marked the way toolPartStatus reads it', () => {
+		const step = part('search', 'approval-requested')
+		const changeMarks = new Map([[step.toolCallId, 'expired' as const]])
+
+		expect(toolPartStatus(step, { busy: false, changeMarks })).toBe('failed')
+		expect(registry.fold([step], { busy: false, changeMarks })).toMatchObject([
+			{ kind: 'steps', failed: 1 }
+		])
+	})
+
+	test('reads an older answer by its own calls, not the turn', () => {
+		const cutOff = part('search', 'input-available')
+		const older = { busy: true, messageId: 'a1', latestAssistantId: 'a2' }
+
+		expect(registry.fold([cutOff], { ...older, last: true })).toMatchObject([
+			{ kind: 'steps', working: false, failed: 1 }
+		])
+		expect(
+			registry.fold([cutOff], { ...older, messageId: 'a2', last: true })
+		).toMatchObject([{ kind: 'steps', working: true, failed: 0 }])
+	})
+
 	test('keeps the run that ends the message working between two steps', () => {
 		const done = [part('search', 'output-available', {})]
 
@@ -125,6 +147,63 @@ describe('createCardRegistry', () => {
 		])
 		expect(registry.fold(done, { busy: false, last: true })).toMatchObject([
 			{ kind: 'steps', working: false }
+		])
+	})
+})
+
+describe('foldToolParts', () => {
+	const call = (id: string, state: string): ToolPart =>
+		({ ...part('search', state), toolCallId: id }) as ToolPart
+	const failed = call('s1', 'output-error')
+	const expired = call('s2', 'approval-requested')
+	const goals = {
+		...call('c1', 'output-available'),
+		toolName: 'listGoals'
+	} as ToolPart
+	const running = call('s3', 'input-available')
+	const parts = [failed, expired, goals, running]
+	const isStep = (entry: ToolPart) =>
+		entry.type === 'dynamic-tool' && entry.toolName === 'search'
+
+	test('folds runs of steps by the isStep it gets, as the registry does', () => {
+		const changeMarks = new Map([['s2', 'expired' as const]])
+
+		expect(
+			foldToolParts(parts, { isStep, busy: true, changeMarks, last: true })
+		).toEqual([
+			{
+				kind: 'steps',
+				key: 's1',
+				parts: [failed, expired],
+				working: false,
+				failed: 2
+			},
+			{ kind: 'part', key: 'c1', part: goals },
+			{
+				kind: 'steps',
+				key: 's3',
+				parts: [running],
+				working: true,
+				failed: 0
+			}
+		])
+		expect(foldToolParts(parts, { isStep, busy: false })).toMatchObject([
+			{ kind: 'steps', working: false, failed: 1 },
+			{ kind: 'part' },
+			{ kind: 'steps', working: false, failed: 1 }
+		])
+		expect(
+			foldToolParts(parts, {
+				isStep,
+				busy: true,
+				messageId: 'a1',
+				latestAssistantId: 'a2',
+				last: true
+			})
+		).toMatchObject([
+			{ kind: 'steps', working: false, failed: 1 },
+			{ kind: 'part' },
+			{ kind: 'steps', working: false, failed: 1 }
 		])
 	})
 })

@@ -127,6 +127,74 @@ describe('createChatRoute', () => {
 		expect(locales).toEqual(['da'])
 	})
 
+	test("should keep the app's own checks on bodySchema, such as which files may be attached", async () => {
+		// Given a schema that takes PNG files only
+		const app = new Hono().route(
+			'/',
+			createChatRoute({
+				path: '/chat',
+				auth: async (c) => c.req.header('authorization') ?? null,
+				bodySchema: chatTurnBodySchema.refine((body) =>
+					body.messages.every((message) =>
+						message.parts.every(
+							(part) => part.type !== 'file' || part.mediaType === 'image/png'
+						)
+					)
+				),
+				runTurn: async () => ({
+					kind: 'stream',
+					threadKey: THREAD,
+					stream: answer()
+				})
+			})
+		)
+		const withFile = (mediaType: string) =>
+			post({
+				threadId: 't1',
+				messages: [
+					{
+						...MESSAGE,
+						parts: [{ type: 'file', mediaType, url: 'data:;base64,AA==' }]
+					}
+				]
+			})
+
+		// When a PNG and a PDF are posted, then only the PNG starts a turn
+		expect((await app.request(withFile('image/png'))).status).toBe(200)
+		expect((await app.request(withFile('application/pdf'))).status).toBe(400)
+	})
+
+	test('should answer 400, not 500, when an async check on bodySchema refuses the body', async () => {
+		// Given a check that looks the thread up before it decides
+		const known = new Set(['t1'])
+		const app = new Hono().route(
+			'/',
+			createChatRoute({
+				path: '/chat',
+				auth: async (c) => c.req.header('authorization') ?? null,
+				bodySchema: chatTurnBodySchema.refine(
+					async (body) => known.has(body.threadId),
+					{ message: 'Unknown thread' }
+				),
+				runTurn: async () => ({
+					kind: 'stream',
+					threadKey: THREAD,
+					stream: answer()
+				})
+			})
+		)
+
+		// When a known and an unknown thread are posted
+		const ok = await app.request(post({ threadId: 't1', messages: [MESSAGE] }))
+		const unknown = await app.request(
+			post({ threadId: 't2', messages: [MESSAGE] })
+		)
+
+		// Then the unknown one is an invalid request
+		expect(ok.status).toBe(200)
+		expect(unknown.status).toBe(400)
+	})
+
 	test("should call the app's parseBody as a method of its options", async () => {
 		// Given options whose parseBody reads another of their fields
 		const options = {

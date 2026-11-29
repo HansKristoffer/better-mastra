@@ -102,7 +102,17 @@ const bodySchema = chatTurnBodySchema
 parseBody: (json) => parseChatTurnBody(bodySchema, json) // undefined answers 400
 ```
 
-`createChatRoute({ bodySchema })` is the same as that `parseBody`.
+`createChatRoute({ bodySchema })` is the same as that `parseBody`. Put the app's own checks on the schema with zod's `refine`, async ones too. A body that fails one answers 400:
+
+```ts
+const bodySchema = chatTurnBodySchema.refine((body) =>
+	body.messages.every((message) =>
+		message.parts.every((part) => part.type !== 'file' || part.mediaType === 'image/png')
+	)
+) // only PNG screenshots may be attached
+```
+
+The check runs before the AI SDK checks the parts, so read a part's fields as untrusted. A check that needs the caller belongs in `parseBody`.
 
 `defineChatErrors` gives an app its own refusal codes beside the built-in ones:
 
@@ -326,9 +336,9 @@ The session's state is low-level; the helpers below read it the way a chat panel
   		stopped: ({ reason }) => (reason === TOOL_CALL_BUDGET_STOP_REASON ? t('chat.stopped') : t('chat.somethingWentWrong'))
   	})
   ```
-- **Composer**: `useChatComposer(thread, { files, uploading })` (Vue and React) returns `text` (with `setText` in React), `canSend` and `submit()`. A message the turn hands back (`restoredDraft`) returns to the field once, and only into an empty one. Text queues while the turn runs; a message with files never does, and nothing goes out while `uploading()` is true. `submit()` clears the text when the message went out; reset the attachments when it returns true.
-- **Tool status**: `toolPartStatus(part, view)` reads a tool part as `running`, `waiting`, `done`, `failed` or `declined`. A call still without a result once the turn is no longer busy never ran, so it is `failed` instead of a spinner that turns for ever; while the turn `waiting`s for the user it is `waiting`. A change the session marked (`changeMarks`, on the view) reads `failed` once the server no longer has it, and `declined` when the user moved on, instead of `waiting` for ever. `registry.fold(parts, { ...view, last })` gives each `steps` group `working` (a step runs, or the group ends the message while busy) and a `failed` count; `<ToolParts busy waiting last>` passes both to `Steps`.
-- **Labels**: `describeToolInput(input, { limit: 6, maxLength: 80, omit: [] })` gives one `{ key, value }` line per field with a value, for an approval prompt. `humanizeToolName(name)` reads `navigateToPage` as "Navigate to page"; with `{ namespaceSeparator: '_', withoutNamespace }` it reads `deal_getKanbanStats` as "Get kanban stats".
+- **Composer**: `useChatComposer(thread, { files, uploading, queue })` (Vue and React) returns `text` (with `setText` in React), `canSend` and `submit()`. A message the turn hands back (`restoredDraft`) returns to the field once, and only into an empty one. Text queues while the turn runs; a message with files never does, and nothing goes out while `uploading()` is true. With `queue: false`, no text queues either: `canSend` is false and `submit()` returns false until the turn ends, and the text stays in the field. `submit()` clears the text when the message went out; reset the attachments when it returns true. The composer hands the text over as typed, and the turn trims it before it sends or queues it, so leading and trailing whitespace never reach the server.
+- **Tool status**: `toolPartStatus(part, { ...view, messageId: message.id })` reads a tool part as `running`, `waiting`, `done`, `failed` or `declined`. A call still without a result once the turn is no longer busy never ran, so it is `failed` instead of a spinner that turns for ever; while the turn `waiting`s for the user it is `waiting`. `busy` and `waiting` are about the newest answer (`latestAssistantId`), not the whole thread. With `messageId`, a call cut off in an older answer is `failed` while a new answer streams; without it, that call reads `running`. A change the session marked (`changeMarks`, on the view) reads `failed` once the server no longer has it, and `declined` when the user moved on, instead of `waiting` for ever. `registry.fold(parts, { ...view, messageId: message.id, last })` gives each `steps` group `working` (a step runs, or the group ends the message while busy) and a `failed` count, read the way `toolPartStatus` reads each step. Without a card registry, `foldToolParts(parts, { isStep, ...view, messageId: message.id, last })` folds the parts themselves by your own `isStep(part)`, with the same keys, `working` and `failed`; leave out the parts that draw nothing first. `<ToolParts busy waiting changeMarks messageId latestAssistantId last>` passes the same options to `fold` and its `working` and `failed` to `Steps`, so its count matches each card's `toolPartStatus`.
+- **Labels**: `describeToolInput(input, { limit: 6, maxLength: 80, omit: [] })` gives one `{ key, value }` line per field with a value, for an approval prompt. `limit: Infinity` gives a line for every field, and `maxLength: Infinity` never clips a value. `humanizeToolName(name)` reads `navigateToPage` as "Navigate to page"; with `{ namespaceSeparator: '_', withoutNamespace }` it reads `deal_getKanbanStats` as "Get kanban stats".
 
 Nothing in `/client` or `/react` touches the DOM, so both run in React Native.
 
@@ -543,13 +553,16 @@ Failure behaviour: a buffer over `maxBufferBytes` (2 MB) keeps streaming but new
 
 `withUsage({ llms, sink, onSinkError })` returns `generateText`, `generateObject` and `meterStream` that report every run's tokens and cost to your sink; `meterStream` also takes a finished run's values, such as the turn's `usage`. A sink that throws loses its row: log it with `onSinkError`. `createModelBudget` caps concurrent background model calls per provider and backs off on 429s.
 
-`admitUserRequest` charges one request against every window of a user's operation at once, or refuses it with the seconds until the fullest window has room. The keys hold an HMAC of the user id, never the id itself. Pass any Redis client's `EVAL`:
+`admitUserRequest` charges one request against every window of a user's operation at once, or refuses it with the seconds until the fullest window has room. The keys hold an HMAC of the user id, never the id itself. Pass a Redis client with a raw `send`, such as Bun's `RedisClient` or hanzio's `createManagedRedis()`. It sends the script by its SHA, loaded once per client, and sends the source again when Redis has forgotten it:
 
 ```ts
+import { RedisClient } from 'bun'
 import { admitUserRequest } from 'better-mastra/usage'
 
+const redis = new RedisClient(process.env.REDIS_URL)
+
 const admission = await admitUserRequest({
-	runScript: (script, keys, args) => redis.send('EVAL', [script, String(keys.length), ...keys, ...args.map(String)]),
+	redis,
 	secret: process.env.AUTH_SECRET,
 	keyPrefix: 'app:ai-usage',
 	operation: 'receipt',
@@ -561,6 +574,8 @@ const admission = await admitUserRequest({
 })
 // { kind: 'admitted' } | { kind: 'limited', retryAfterSeconds } | { kind: 'unavailable', error }
 ```
+
+For another client, pass `runScript: (script, keys, args) => …`, which runs `EVAL`, or an adapter with `eval` (`bunRedis`, `ioRedis`, `upstashRedis`).
 
 `unavailable` means Redis failed or did not answer within `timeoutMs` (3 s), and the choice is yours: let the request through or refuse it. `admissionRefusal` makes it explicit for the turn's `admit`, and a limited request reaches the client with `Retry-After`:
 
@@ -630,7 +645,8 @@ const embedder = createEmbedder({
 	batchTokenBudget: { tokens: 250_000 }, // OpenAI caps a request at 300k tokens
 	onRejectedInput: { kind: 'null', retryChars: 4_000 },
 	telemetry: { recordInputs: false, recordOutputs: false },
-	queryTimeoutMs: 10_000
+	queryTimeoutMs: 10_000,
+	queryMaxRetries: 1
 })
 
 // Search: rank by keywords alone when the vector is not there within 450 ms.
@@ -649,6 +665,24 @@ Every option is opt-in; without them the embedder behaves as before.
 - `embedQuery(value, context, { budgetMs })` resolves `null` when the vector isn't there within `budgetMs`, or the request failed (logged). The request runs on, reports its usage and fills both caches, so the next page or the same query answers from memory. Without `budgetMs`, `embedQuery` waits and throws as before.
 - `hedgeAfterMs` sends a second request when the first has not answered that long after it went out; the first valid answer wins (a vector of the wrong size does not) and the other is aborted. Set it near your p90 and below `budgetMs`. Concurrent calls share one request, so the call that starts it decides whether it hedges.
 - `queryTimeoutMs` aborts a query's request after that long, and fails it then even if the model ignores the abort, so the next call asks again. Set it with `budgetMs`: a request that never answers would otherwise hold every later call for that query.
+- `queryMaxRetries` sets how often a query's request is retried after a 429 or 5xx, apart from documents, which keep the AI SDK's own. The default is the AI SDK's 2. `queryTimeoutMs` holds across the retries.
+- `onRequest({ kind, inputs, ms, attempt, context, error })` is called as each provider request ends, so an app can log slow queries without a model middleware. `kind` is `'query'` or `'documents'`, `inputs` are the texts sent (after the caps), and `ms` includes the AI SDK's retries. `attempt` is 2 for a hedged second request; the one that lost the race is reported with its abort as `error`. A hook that throws is logged and does not fail the call.
+
+  ```ts
+  onRequest: ({ kind, ms, attempt, error }) => {
+  	if (kind === 'query' && ms > 300) log.warn('Slow query embedding', { ms, attempt, error })
+  }
+  ```
+
+- `embedMany(values, context, { onBatch })` calls `onBatch({ indexes, values, embeddings })` as each batch finishes, so an indexer can save batch by batch instead of holding every vector until the end. `indexes` say where the batch's inputs sit in `values`. An async `onBatch` is awaited, so saves share `concurrency`, and one that throws fails the call.
+
+  ```ts
+  await embedder.embedMany(chunks.map((chunk) => chunk.text), undefined, {
+  	onBatch: ({ indexes, embeddings }) => saveChunks(indexes.map((at, n) => ({ id: chunks[at].id, embedding: embeddings[n] })))
+  })
+  ```
+
+- Every vector the provider returns is checked: it must not be empty, must have `dimensions` values when that is set, and must hold only finite numbers. One that fails (a `NaN`, `Infinity` or a non-number) throws, as a failed request does.
 - `hasCachedQuery(value)` tells whether `embedQuery(value)` answers from this process, from a remembered vector or a request already in flight, so a search can plan for the round trip.
 
 ## Evals (`better-mastra/evals`)

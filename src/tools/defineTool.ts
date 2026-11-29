@@ -9,7 +9,7 @@
 
 import type { RequestContext } from '@mastra/core/request-context'
 import { createTool, type Tool } from '@mastra/core/tools'
-import { keyBy, mapValues, omit, stableStringify } from 'hanzio'
+import { omit, stableStringify } from 'hanzio'
 
 import {
 	CHANGE_UNREAD_SENTENCE,
@@ -393,11 +393,13 @@ export function toToolSet(definitions: readonly DefinedTool[]): {
 	readonly tools: Record<string, AnyTool>
 	readonly toolTiers: Record<string, string>
 } {
-	const byName = keyBy(definitions, 'name')
-
 	return {
-		tools: mapValues(byName, (tool) => tool.tool),
-		toolTiers: mapValues(byName, (tool) => tool.tier)
+		tools: Object.fromEntries(
+			definitions.map((definition) => [definition.name, definition.tool])
+		),
+		toolTiers: Object.fromEntries(
+			definitions.map((definition) => [definition.name, definition.tier])
+		)
 	}
 }
 

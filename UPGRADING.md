@@ -14,6 +14,47 @@ bun pm ls --all | grep -E " (@mastra/core|zod|ai)@" | sed -E 's/^[^@a-z]*//' | s
 
 Each name must appear on one line. With npm, `npm ls @mastra/core zod ai` shows the same and which package pulled in a second copy. Fix a duplicate by moving your own dependency into the range in better-mastra's `peerDependencies`.
 
+## 0.13.0
+
+No export was removed or renamed, and no existing union requires new switch cases.
+
+### Default behaviour changes
+
+- **hanzio `^5.0.0`.** better-mastra now depends on hanzio 5, so an app on hanzio 5 installs one copy instead of two. An app still on hanzio 3 or 4 gets a second copy for better-mastra until it upgrades (hanzio's README has **Migrating to 4.0** and **Migrating to 5.0**). Check afterwards: `bun pm ls --all | grep " hanzio@"` lists one version.
+- **`createEmbedder` refuses a vector with a value that is not a finite number** (`NaN`, `Infinity`, not a number), as it refuses one of the wrong length: the query or batch throws `Embedding value <i> is not a finite number` instead of storing it. Nothing to change; a provider that sent such vectors now shows up in the error log.
+- **`fold` counts what `toolPartStatus` counts.** `registry.fold(parts, view)` read each step with only `busy` and `waiting`, so a step the session marked `expired` or `movedOn` (`changeMarks`) counted as waiting, not failed, and the group's `failed` could disagree with the step's own card. It now passes `changeMarks` (and `messageId`, `latestAssistantId`) on. Check afterwards: an activity list over an approval the server no longer has shows it as failed.
+
+### Worth adopting
+
+- **Pass the message to `toolPartStatus`.** The turn view's `busy` and `waiting` are about the newest answer, so a call cut off in an older answer (no result) read `running` while a new answer streamed. Pass the part's message and the newest answer's id, which the view already carries:
+
+  ```ts
+  toolPartStatus(part, { ...view, messageId: message.id })
+  registry.fold(parts, { ...view, messageId: message.id, last })
+  ```
+
+  `<ToolParts>` takes the same as props, in Vue and React: pass `changeMarks`, `messageId` and `latestAssistantId` beside `busy` and `waiting`. In an older answer, `fold` keeps each group's `working` false. Check afterwards: send a message after an answer that was cut off mid-call. The old call reads `failed`, and the new answer's calls still read `running`.
+- **`foldToolParts(parts, { isStep, ...view, last })`** (`better-mastra/client`) is `registry.fold` for an app without a card registry. It replaces a hand-written grouping of step parts and its `working`/`failed` summary. Its groups are `{ kind: 'part', part }` and `{ kind: 'steps', parts, working, failed }`, keyed by the first part's tool call id.
+- **`admitUserRequest({ redis })` takes Bun's `RedisClient`** (or anything with a raw `send(command, args)`, such as hanzio's `createManagedRedis`) and sends its script by SHA itself. It replaces the `createLuaScript` glue around `runScript`:
+
+  ```ts
+  // before
+  const admissionScript = createLuaScript(
+  	(command, args) => redisClient.send(command, args),
+  	USER_REQUEST_ADMISSION_SCRIPT
+  )
+  await admitUserRequest({
+  	runScript: (_script, keys, args) => admissionScript(keys, args.map(String)),
+  	...rest
+  })
+  // after
+  await admitUserRequest({ redis: redisClient, ...rest })
+  ```
+
+  Check afterwards: the counts carry on (same keys), and a request over the limit is still refused with `usage_limited`.
+- **`createEmbedder({ queryMaxRetries, onRequest })` and `embedMany(values, context, { onBatch })`** (`better-mastra/embeddings`): retries for queries on their own, a hook per provider request with its `ms` for a slow-query log (it replaces a timing model middleware), and a callback per finished batch so an indexer saves batch by batch.
+- **`useChatComposer(thread, { queue: false })`** (`better-mastra/vue`, `better-mastra/react`) keeps Send disabled while an answer streams, instead of queueing the text. It replaces a `canSend && !view.busy` wrapper around the composer. The default (`true`) queues as before.
+
 ## 0.12.0
 
 No export was removed or renamed, and no existing union requires new switch cases. Dictation moves to the Soniox model that keeps working after 2026-12-15, one eval check now catches writes it used to miss, and `createMcpRelay` sends only the fields a tool declares for an object hidden input. New helpers replace glue the apps wrote by hand: eval adapters, thread schemas and route shorthands on the server, the turn view, composer, tool status and dictation field in the chat clients, a new `better-mastra/attachments` for files on chat messages, and `better-mastra/mcp-relay/mastra` for relayed MCP tools as agent tools. `createEmbedder` gains opt-in input caps, token-budget batches, rejected-input splitting and budgeted, hedged queries.
