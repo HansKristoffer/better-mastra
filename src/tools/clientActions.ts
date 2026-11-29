@@ -14,7 +14,6 @@
 
 import { createTool } from '@mastra/core/tools'
 import type { JSONSchema7 } from 'json-schema'
-import { keyBy, mapValues } from 'hanzio'
 
 import {
 	CLIENT_ACTION_DISPATCHER_TOOL,
@@ -55,16 +54,19 @@ const DISPATCHER_INPUT_SCHEMA: JSONSchema7 = {
 export function buildClientActionTools(
 	definitions: readonly ClientToolDef[]
 ): Record<string, ReturnType<typeof createTool>> {
-	return mapValues(keyBy(definitions, 'name'), (definition) =>
-		createTool({
-			id: definition.name,
-			description: definition.description,
-			inputSchema:
-				Object.keys(definition.jsonSchema).length > 0
-					? (compactJsonSchema(definition.jsonSchema) as JSONSchema7)
-					: PERMISSIVE_OBJECT_SCHEMA,
-			requireApproval: definition.requiresApproval === true
-		})
+	return Object.fromEntries(
+		definitions.map((definition) => [
+			definition.name,
+			createTool({
+				id: definition.name,
+				description: definition.description,
+				inputSchema:
+					Object.keys(definition.jsonSchema).length > 0
+						? (compactJsonSchema(definition.jsonSchema) as JSONSchema7)
+						: PERMISSIVE_OBJECT_SCHEMA,
+				requireApproval: definition.requiresApproval === true
+			})
+		])
 	)
 }
 
@@ -86,14 +88,13 @@ export function clientActionToolSet(
 	readonly names: string[]
 } {
 	const serverTools = options.serverTools ?? {}
-	const actions = Object.values(
-		keyBy(
-			definitions.filter(
-				(definition) => !Object.hasOwn(serverTools, definition.name)
-			),
-			'name'
-		)
-	)
+	const actions = [
+		...new Map(
+			definitions
+				.filter((definition) => !Object.hasOwn(serverTools, definition.name))
+				.map((definition) => [definition.name, definition])
+		).values()
+	]
 
 	return {
 		clientTools: buildClientActionTools(actions),

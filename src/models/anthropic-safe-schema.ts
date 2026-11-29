@@ -28,7 +28,10 @@ function stripUnsupported(value: unknown): unknown {
 	if (value === null || typeof value !== 'object') return value
 	if (Array.isArray(value)) return value.map(stripUnsupported)
 
-	const node: Record<string, unknown> = mapValues(value, stripUnsupported)
+	const node: Record<string, unknown> = mapValues(
+		value as Record<string, unknown>,
+		stripUnsupported
+	)
 
 	const type = node.type
 	for (const [kind, keys] of typedEntries(STRIP)) {

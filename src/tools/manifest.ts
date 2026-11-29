@@ -4,7 +4,7 @@
  * itself, so a client bundle never imports server code.
  */
 
-import { isRecord, keyBy, mapValues } from 'hanzio'
+import { isRecord } from 'hanzio'
 
 import type { DefinedTool, ToolKind } from './defineTool.js'
 
@@ -39,13 +39,18 @@ export function buildToolManifest<TKind extends string = ToolKind>(
 	definitions: readonly DefinedTool[],
 	options: { readonly kind?: (definition: DefinedTool) => TKind } = {}
 ): ToolManifest<TKind> {
-	return mapValues(keyBy(definitions, 'name'), (definition) => ({
-		...definition.manifest,
-		kind: options.kind?.(definition) ?? (definition.kind as TKind),
-		tier: definition.tier,
-		card: definition.card,
-		invalidates: definition.invalidates
-	}))
+	return Object.fromEntries(
+		definitions.map((definition) => [
+			definition.name,
+			{
+				...definition.manifest,
+				kind: options.kind?.(definition) ?? (definition.kind as TKind),
+				tier: definition.tier,
+				card: definition.card,
+				invalidates: definition.invalidates
+			}
+		])
+	)
 }
 
 /**
