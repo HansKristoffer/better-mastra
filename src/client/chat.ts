@@ -64,7 +64,11 @@ class ObservableChatState<M extends UIMessage> implements ChatState<M> {
 	}
 
 	pushMessage = (message: M): void => {
-		this.#messages = this.#messages.concat(message)
+		// A streamed answer arrives here as the live message the AI SDK keeps
+		// writing into. Stored as is, `replaceMessage` would compare its parts
+		// with themselves and keep them, so a tool part that got its result in
+		// place would keep its identity and never re-render.
+		this.#messages = this.#messages.concat(this.snapshot(message))
 		this.#notify()
 	}
 
