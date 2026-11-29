@@ -553,13 +553,16 @@ Failure behaviour: a buffer over `maxBufferBytes` (2 MB) keeps streaming but new
 
 `withUsage({ llms, sink, onSinkError })` returns `generateText`, `generateObject` and `meterStream` that report every run's tokens and cost to your sink; `meterStream` also takes a finished run's values, such as the turn's `usage`. A sink that throws loses its row: log it with `onSinkError`. `createModelBudget` caps concurrent background model calls per provider and backs off on 429s.
 
-`admitUserRequest` charges one request against every window of a user's operation at once, or refuses it with the seconds until the fullest window has room. The keys hold an HMAC of the user id, never the id itself. Pass any Redis client's `EVAL`:
+`admitUserRequest` charges one request against every window of a user's operation at once, or refuses it with the seconds until the fullest window has room. The keys hold an HMAC of the user id, never the id itself. Pass a Redis client with a raw `send`, such as Bun's `RedisClient` or hanzio's `createManagedRedis()`. It sends the script by its SHA, loaded once per client, and sends the source again when Redis has forgotten it:
 
 ```ts
+import { RedisClient } from 'bun'
 import { admitUserRequest } from 'better-mastra/usage'
 
+const redis = new RedisClient(process.env.REDIS_URL)
+
 const admission = await admitUserRequest({
-	runScript: (script, keys, args) => redis.send('EVAL', [script, String(keys.length), ...keys, ...args.map(String)]),
+	redis,
 	secret: process.env.AUTH_SECRET,
 	keyPrefix: 'app:ai-usage',
 	operation: 'receipt',
@@ -571,6 +574,8 @@ const admission = await admitUserRequest({
 })
 // { kind: 'admitted' } | { kind: 'limited', retryAfterSeconds } | { kind: 'unavailable', error }
 ```
+
+For another client, pass `runScript: (script, keys, args) => …`, which runs `EVAL`, or an adapter with `eval` (`bunRedis`, `ioRedis`, `upstashRedis`).
 
 `unavailable` means Redis failed or did not answer within `timeoutMs` (3 s), and the choice is yours: let the request through or refuse it. `admissionRefusal` makes it explicit for the turn's `admit`, and a limited request reaches the client with `Retry-After`:
 
