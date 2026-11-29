@@ -1,5 +1,10 @@
 import { describe, expect, mock, test } from 'bun:test'
-import { createUIMessageStreamResponse, type FileUIPart } from 'ai'
+import {
+	createUIMessageStreamResponse,
+	type FileUIPart,
+	isToolUIPart,
+	type UIMessageChunk
+} from 'ai'
 import {
 	computed,
 	createSSRApp,
@@ -79,6 +84,54 @@ describe('useChatSession', () => {
 		session.chat.messages = []
 
 		expect(chat.messages.value).toHaveLength(2)
+	})
+
+	test('gives a tool part a new object when its result arrives, so its card draws again', async () => {
+		let controller!: ReadableStreamDefaultController<UIMessageChunk>
+		const session = createChatSession({
+			threadId: 'thread-1',
+			transport: {
+				api: 'https://api.test/chat',
+				fetch: async () =>
+					createUIMessageStreamResponse({
+						stream: new ReadableStream({
+							start(streamController) {
+								controller = streamController
+								controller.enqueue({ type: 'start', messageId: 'a1' })
+								controller.enqueue({
+									type: 'tool-input-available',
+									toolCallId: 'c1',
+									toolName: 'listTasks',
+									input: {}
+								})
+							}
+						})
+					})
+			}
+		})
+		const scope = effectScope()
+		const chat = scope.run(() => useChatSession(session))!
+		const toolPart = () => chat.messages.value.at(-1)?.parts.find(isToolUIPart)
+
+		chat.send('Which tasks are open?')
+		await wait(60)
+
+		const running = toolPart()
+
+		expect(running?.state).toBe('input-available')
+
+		controller.enqueue({
+			type: 'tool-output-available',
+			toolCallId: 'c1',
+			output: { count: 2 }
+		})
+		await wait(60)
+
+		expect(toolPart()?.state).toBe('output-available')
+		expect(toolPart()).not.toBe(running)
+
+		controller.close()
+		scope.stop()
 	})
 
 	test('useChatThread switches threads reactively and ignores stale loads', async () => {
