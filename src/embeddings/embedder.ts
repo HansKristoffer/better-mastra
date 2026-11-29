@@ -62,6 +62,20 @@ export type EmbeddingUsage<TContext> = {
 	context: TContext | undefined
 }
 
+/** One request to the provider, timed from sending to its answer or failure. */
+export type EmbeddingRequest<TContext> = {
+	kind: 'query' | 'documents'
+	/** The inputs sent, after the caps. */
+	inputs: string[]
+	/** The AI SDK's retries included. */
+	ms: number
+	/** 1, or 2 for a query's hedged second request. */
+	attempt: number
+	context: TContext | undefined
+	/** Why it failed: the provider's error, an abort (a hedge that lost, a timeout) or a refused vector. */
+	error?: unknown
+}
+
 const SHARED_TTL_SECONDS = 24 * 60 * 60
 const MEMORY_TTL_MS = 5 * 60 * 1000
 const MEMORY_MAX_ENTRIES = 500
@@ -179,6 +193,11 @@ export type EmbedderOptions<
 	 * AI SDK's.
 	 */
 	queryMaxRetries?: number
+	/**
+	 * Called as each provider request ends, with how long it took, so an app
+	 * can log slow queries. A hook that throws is logged, not passed on.
+	 */
+	onRequest?: (request: EmbeddingRequest<TContext>) => void
 	logger?: Logger
 }
 
@@ -326,6 +345,29 @@ export function createEmbedder<
 		if (tokens > 0) input.usage?.({ tokens, modelId, context })
 	}
 
+	/** `send()`, reported to `onRequest` as it ends. */
+	async function timed<T>(
+		request: Omit<EmbeddingRequest<TContext>, 'ms' | 'error'>,
+		send: () => Promise<T>
+	) {
+		const { onRequest } = input
+		if (!onRequest) return send()
+		const started = performance.now()
+		let failure: { error: unknown } | undefined
+		try {
+			return await send()
+		} catch (error) {
+			failure = { error }
+			throw error
+		} finally {
+			try {
+				onRequest({ ...request, ms: performance.now() - started, ...failure })
+			} catch (error) {
+				logger.warn('Embedding onRequest failed', errorAttributes(error))
+			}
+		}
+	}
+
 	async function readShared(key: string) {
 		if (!input.cache) return null
 		try {
@@ -342,7 +384,11 @@ export function createEmbedder<
 	 * One request, and a second once the first is `hedgeAfterMs` late; the
 	 * first answer wins. Past `queryTimeoutMs` it fails, answered or not.
 	 */
-	async function requestQuery(value: string, hedgeAfterMs: number | undefined) {
+	async function requestQuery(
+		value: string,
+		hedgeAfterMs: number | undefined,
+		context: TContext | undefined
+	) {
 		const settled = new AbortController()
 		const deadline = new AbortController()
 		const timeoutMs = input.queryTimeoutMs
@@ -361,21 +407,22 @@ export function createEmbedder<
 			...(timeoutMs === undefined ? [] : [deadline.signal])
 		]
 		// Each answer is checked before it can win, so a malformed one leaves the race to the other.
-		const send = () =>
-			embed({
-				model: input.model,
-				value,
-				...callOptions,
-				...(input.queryMaxRetries !== undefined && {
-					maxRetries: input.queryMaxRetries
-				}),
-				...(signals.length > 0 && { abortSignal: AbortSignal.any(signals) })
-			}).then((result) => {
+		const send = (attempt: number) =>
+			timed({ kind: 'query', inputs: [value], attempt, context }, async () => {
+				const result = await embed({
+					model: input.model,
+					value,
+					...callOptions,
+					...(input.queryMaxRetries !== undefined && {
+						maxRetries: input.queryMaxRetries
+					}),
+					...(signals.length > 0 && { abortSignal: AbortSignal.any(signals) })
+				})
 				checked(result.embedding)
 				return result
 			})
 		const attempts = async () => {
-			const first = send()
+			const first = send(1)
 			if (hedgeAfterMs === undefined) return first
 			const answered = await withinBudget(
 				first.then(
@@ -385,7 +432,7 @@ export function createEmbedder<
 				hedgeAfterMs
 			)
 			if (answered) return first
-			return Promise.any([first, send()])
+			return Promise.any([first, send(2)])
 		}
 
 		const work = attempts()
@@ -439,7 +486,7 @@ export function createEmbedder<
 			const shared = await readShared(key)
 			if (shared) return shared
 			cached = false
-			const result = await requestQuery(query, options.hedgeAfterMs)
+			const result = await requestQuery(query, options.hedgeAfterMs, context)
 			// Reported when the request ends, even past the caller's budget.
 			tokens = result.usage.tokens ?? 0
 			report(tokens, context)
@@ -493,20 +540,23 @@ export function createEmbedder<
 		context: TContext | undefined,
 		abortSignal: AbortSignal | undefined
 	) {
-		const result = await aiEmbedMany({
-			model: input.model,
-			values: batch,
-			...callOptions,
-			...(abortSignal && { abortSignal })
+		const request = { inputs: batch, attempt: 1, context }
+		return timed({ kind: 'documents', ...request }, async () => {
+			const result = await aiEmbedMany({
+				model: input.model,
+				values: batch,
+				...callOptions,
+				...(abortSignal && { abortSignal })
+			})
+			if (result.embeddings.length !== batch.length) {
+				throw new Error(
+					`Incomplete embedding batch: ${result.embeddings.length} of ${batch.length}`
+				)
+			}
+			const embeddings = result.embeddings.map(checked)
+			report(result.usage.tokens ?? 0, context)
+			return embeddings
 		})
-		if (result.embeddings.length !== batch.length) {
-			throw new Error(
-				`Incomplete embedding batch: ${result.embeddings.length} of ${batch.length}`
-			)
-		}
-		const embeddings = result.embeddings.map(checked)
-		report(result.usage.tokens ?? 0, context)
-		return embeddings
 	}
 
 	/**

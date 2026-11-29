@@ -12,6 +12,7 @@ import { MockEmbeddingModelV4 } from 'ai/test'
 import {
 	createEmbedder,
 	type EmbedderOptions,
+	type EmbeddingRequest,
 	type EmbeddingUsage,
 	type EmbedQueryResult
 } from './embedder'
@@ -231,6 +232,30 @@ describe('embedMany', () => {
 		await expect(embedder().embedMany(['doc'])).rejects.toThrow(
 			'Embedding value 1 is not a finite number'
 		)
+	})
+
+	test('onRequest reports each batch, and a hook that throws is only logged', async () => {
+		const requests: EmbeddingRequest<string>[] = []
+		const vectors = await embedder({
+			batchSize: 2,
+			onRequest: (request) => requests.push(request)
+		}).embedMany(['a', 'b', 'c'], 'org_1')
+		expect(vectors).toHaveLength(3)
+		expect(requests).toMatchObject([
+			{ kind: 'documents', inputs: ['a', 'b'], attempt: 1, context: 'org_1' },
+			{ kind: 'documents', inputs: ['c'], attempt: 1, context: 'org_1' }
+		])
+		expect(requests.every((request) => request.ms >= 0)).toBe(true)
+
+		const logged: string[] = []
+		const result = await embedder({
+			onRequest: () => {
+				throw new Error('hook broke')
+			},
+			logger: { info: () => {}, warn: (message) => logged.push(message) }
+		}).embedMany(['a'])
+		expect(result).toHaveLength(1)
+		expect(logged).toEqual(['Embedding onRequest failed'])
 	})
 
 	test('refuses a query vector holding NaN', async () => {
@@ -609,6 +634,55 @@ describe('embedQuery timing', () => {
 		await settle()
 		pending[1]?.answer([0.4, 0.5])
 		expect(await result).toMatchObject({ embedding: [0.4, 0.5] })
+	})
+
+	test('onRequest times each query request, the hedged one too', async () => {
+		const requests: EmbeddingRequest<string>[] = []
+		const queries = slow({ onRequest: (request) => requests.push(request) })
+
+		const plain = queries.embedQuery('timed', 'org_1')
+		await settle()
+		jest.advanceTimersByTime(120)
+		pending[0]?.answer()
+		await plain
+		expect(requests).toEqual([
+			{
+				kind: 'query',
+				inputs: ['timed'],
+				ms: 120,
+				attempt: 1,
+				context: 'org_1'
+			}
+		])
+
+		requests.length = 0
+		const hedged = queries.embedQuery('hedged', 'org_1', { hedgeAfterMs: 200 })
+		await settle()
+		jest.advanceTimersByTime(200)
+		await settle()
+		jest.advanceTimersByTime(50)
+		pending[2]?.answer()
+		await hedged
+		await settle()
+		expect(requests).toMatchObject([
+			{ inputs: ['hedged'], ms: 50, attempt: 2 },
+			{ inputs: ['hedged'], ms: 250, attempt: 1, error: expect.anything() }
+		])
+		expect(requests[0]).not.toHaveProperty('error')
+	})
+
+	test('onRequest gets the error of a failed query', async () => {
+		const requests: EmbeddingRequest<string>[] = []
+		const result = slow({
+			onRequest: (request) => requests.push(request)
+		}).embedQuery('fails')
+		await settle()
+		jest.advanceTimersByTime(30)
+		pending[0]?.fail(new Error('socket hang up'))
+		await expect(result).rejects.toThrow('socket hang up')
+		expect(requests).toMatchObject([
+			{ kind: 'query', ms: 30, attempt: 1, error: new Error('socket hang up') }
+		])
 	})
 
 	test('a first request answering before hedgeAfterMs sends no second', async () => {

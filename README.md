@@ -660,8 +660,16 @@ Every option is opt-in; without them the embedder behaves as before.
 - `embedQuery(value, context, { budgetMs })` resolves `null` when the vector isn't there within `budgetMs`, or the request failed (logged). The request runs on, reports its usage and fills both caches, so the next page or the same query answers from memory. Without `budgetMs`, `embedQuery` waits and throws as before.
 - `hedgeAfterMs` sends a second request when the first has not answered that long after it went out; the first valid answer wins (a vector of the wrong size does not) and the other is aborted. Set it near your p90 and below `budgetMs`. Concurrent calls share one request, so the call that starts it decides whether it hedges.
 - `queryTimeoutMs` aborts a query's request after that long, and fails it then even if the model ignores the abort, so the next call asks again. Set it with `budgetMs`: a request that never answers would otherwise hold every later call for that query.
+- `queryMaxRetries` sets how often a query's request is retried after a 429 or 5xx, apart from documents, which keep the AI SDK's own. The default is the AI SDK's 2. `queryTimeoutMs` holds across the retries.
+- `onRequest({ kind, inputs, ms, attempt, context, error })` is called as each provider request ends, so an app can log slow queries without a model middleware. `kind` is `'query'` or `'documents'`, `inputs` are the texts sent (after the caps), and `ms` includes the AI SDK's retries. `attempt` is 2 for a hedged second request; the one that lost the race is reported with its abort as `error`. A hook that throws is logged and does not fail the call.
+
+  ```ts
+  onRequest: ({ kind, ms, attempt, error }) => {
+  	if (kind === 'query' && ms > 300) log.warn('Slow query embedding', { ms, attempt, error })
+  }
+  ```
+
 - Every vector the provider returns is checked: it must not be empty, must have `dimensions` values when that is set, and must hold only finite numbers. One that fails (a `NaN`, `Infinity` or a non-number) throws, as a failed request does.
-- `queryMaxRetries` sets how often a query's request is retried after a 429 or 5xx, apart from documents, which keep the AI SDK's own. The default is the AI SDK's 2. `queryTimeoutMs` covers the retries too, so a search on a budget can set it to 0 or 1.
 - `hasCachedQuery(value)` tells whether `embedQuery(value)` answers from this process, from a remembered vector or a request already in flight, so a search can plan for the round trip.
 
 ## Evals (`better-mastra/evals`)

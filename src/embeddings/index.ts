@@ -5,6 +5,7 @@ export {
 	type EmbedderOptions,
 	type EmbeddingCache,
 	type EmbeddingProviderOptions,
+	type EmbeddingRequest,
 	type EmbeddingUsage,
 	type EmbedManyVector,
 	type EmbedQueryOptions,
