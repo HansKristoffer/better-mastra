@@ -33,6 +33,7 @@ No export was removed or renamed, and no existing union requires new switch case
 
   `<ToolParts>` takes the same as props, in Vue and React: pass `changeMarks`, `messageId` and `latestAssistantId` beside `busy` and `waiting`. In an older answer, `fold` keeps each group's `working` false. Check afterwards: send a message after an answer that was cut off mid-call. The old call reads `failed`, and the new answer's calls still read `running`.
 - **`foldToolParts(parts, { isStep, ...view, last })`** (`better-mastra/client`) is `registry.fold` for an app without a card registry. It replaces a hand-written grouping of step parts and its `working`/`failed` summary. Its groups are `{ kind: 'part', part }` and `{ kind: 'steps', parts, working, failed }`, keyed by the first part's tool call id.
+- **`useChatComposer(thread, { queue: false })`** (`better-mastra/vue`, `better-mastra/react`) keeps Send disabled while an answer streams, instead of queueing the text. It replaces a `canSend && !view.busy` wrapper around the composer. The default (`true`) queues as before.
 
 ## 0.12.0
 

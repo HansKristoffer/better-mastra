@@ -316,6 +316,41 @@ describe('useChatComposer', () => {
 		expect(send).toHaveBeenCalledWith('Og så?', { files: [file] })
 		expect(result.current.text).toBe('')
 	})
+
+	test('with queue false, holds the text in the field until the turn ends', () => {
+		const send = mock((_text: string) => true)
+		const { result, rerender } = renderHook(
+			({ turn = { kind: 'idle' } }: ReturnType<typeof props>) =>
+				useChatComposer(
+					{
+						turn,
+						restoredDraft: undefined,
+						send,
+						clearRestoredDraft: () => {}
+					},
+					{ queue: false }
+				),
+			{ initialProps: props({ turn: busy }) }
+		)
+
+		act(() => result.current.setText('Og så?'))
+
+		expect(result.current.canSend).toBe(false)
+		expect(result.current.submit()).toBe(false)
+		expect(send).not.toHaveBeenCalled()
+		expect(result.current.text).toBe('Og så?')
+
+		rerender(props())
+
+		expect(result.current.canSend).toBe(true)
+		let sent = false
+		act(() => {
+			sent = result.current.submit()
+		})
+
+		expect(sent).toBe(true)
+		expect(send).toHaveBeenCalledWith('Og så?', undefined)
+	})
 })
 
 describe('useScreenContext', () => {

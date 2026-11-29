@@ -177,14 +177,20 @@ export interface UseChatComposerOptions {
 	readonly files?: () => readonly FileUIPart[]
 	/** An upload is running: nothing can be sent until it ends. Read reactively. */
 	readonly uploading?: () => boolean
+	/**
+	 * Text queues while the turn runs and goes out when it ends (default
+	 * `true`). With `false`, Send stays disabled until the turn ends and the
+	 * text stays in the field.
+	 */
+	readonly queue?: boolean
 }
 
 export interface ChatComposerRefs {
 	/** The composer's text, for `v-model`. */
 	readonly text: Ref<string>
-	/** Send is enabled: there is text or a file, no upload runs, and a message with files does not have to wait for a busy turn. */
+	/** Send is enabled: there is text or a file, no upload runs, and a message with files (or any message, with `queue: false`) does not have to wait for a busy turn. */
 	readonly canSend: ComputedRef<boolean>
-	/** Sends the text and files, or queues the text while the turn runs, and clears the text. False when nothing went out: the composer keeps it. */
+	/** Sends the text and files, or queues the text while the turn runs (unless `queue` is false), and clears the text. False when nothing went out: the composer keeps it. */
 	readonly submit: () => boolean
 }
 
@@ -416,8 +422,9 @@ export function useChatThread(options: UseChatThreadOptions): ChatThreadRefs {
  * A composer bound to a chat session or thread: its text, whether Send is
  * enabled, and `submit`. A message the turn hands back (`restoredDraft`)
  * returns to the text once, unless the user has typed something else. A
- * message with files never queues, and nothing goes out while an upload runs.
- * Reset the attachments when `submit` returns true.
+ * message with files never queues, nor any message with `queue: false`, and
+ * nothing goes out while an upload runs. Reset the attachments when `submit`
+ * returns true.
  */
 export function useChatComposer(
 	thread: Pick<
@@ -432,8 +439,13 @@ export function useChatComposer(
 		if (options.uploading?.() === true) return false
 
 		const hasFiles = files().length > 0
-		// A message with files cannot be held while the turn runs.
-		if (hasFiles && isChatTurnBusy(thread.turn.value)) return false
+		// A message with files cannot be held while the turn runs, nor any with `queue: false`.
+		if (
+			(hasFiles || options.queue === false) &&
+			isChatTurnBusy(thread.turn.value)
+		) {
+			return false
+		}
 
 		return hasFiles || text.value.trim() !== ''
 	})

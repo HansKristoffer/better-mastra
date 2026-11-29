@@ -429,6 +429,29 @@ describe('useChatComposer', () => {
 		scope.stop()
 	})
 
+	test('with queue false, holds the text in the field until the turn ends', () => {
+		const fake = fakeThread()
+		const scope = effectScope()
+		const composer = scope.run(() =>
+			useChatComposer(fake.refs, { queue: false })
+		)!
+
+		fake.turn.value = busy
+		composer.text.value = 'Og så?'
+
+		expect(composer.canSend.value).toBe(false)
+		expect(composer.submit()).toBe(false)
+		expect(fake.send).not.toHaveBeenCalled()
+		expect(composer.text.value).toBe('Og så?')
+
+		fake.turn.value = { kind: 'idle' }
+
+		expect(composer.canSend.value).toBe(true)
+		expect(composer.submit()).toBe(true)
+		expect(fake.send).toHaveBeenCalledWith('Og så?', undefined)
+		scope.stop()
+	})
+
 	test('keeps the text when the session does not send it', () => {
 		const fake = fakeThread()
 		fake.send.mockImplementation(() => false)
