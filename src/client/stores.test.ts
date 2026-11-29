@@ -3,7 +3,7 @@ import { z } from 'zod'
 
 import { defineClientAction } from './actions'
 import { createCardRegistry } from './cards'
-import type { ToolPart } from './messages'
+import { type ToolPart, toolPartStatus } from './messages'
 import { createOptimisticRatings } from './ratings'
 import { createScreenContextStack } from './screen-context'
 
@@ -112,6 +112,28 @@ describe('createCardRegistry', () => {
 			[false, 1],
 			[false, 0]
 		])
+	})
+
+	test('counts a step the session marked the way toolPartStatus reads it', () => {
+		const step = part('search', 'approval-requested')
+		const changeMarks = new Map([[step.toolCallId, 'expired' as const]])
+
+		expect(toolPartStatus(step, { busy: false, changeMarks })).toBe('failed')
+		expect(registry.fold([step], { busy: false, changeMarks })).toMatchObject([
+			{ kind: 'steps', failed: 1 }
+		])
+	})
+
+	test('reads an older answer by its own calls, not the turn', () => {
+		const cutOff = part('search', 'input-available')
+		const older = { busy: true, messageId: 'a1', latestAssistantId: 'a2' }
+
+		expect(registry.fold([cutOff], { ...older, last: true })).toMatchObject([
+			{ kind: 'steps', working: false, failed: 1 }
+		])
+		expect(
+			registry.fold([cutOff], { ...older, messageId: 'a2', last: true })
+		).toMatchObject([{ kind: 'steps', working: true, failed: 0 }])
 	})
 
 	test('keeps the run that ends the message working between two steps', () => {

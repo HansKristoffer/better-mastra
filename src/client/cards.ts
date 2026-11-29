@@ -65,8 +65,9 @@ export interface CardRegistry<S extends CardSchemas> {
 	/**
 	 * Neighbouring tool parts in order, each run of adjacent steps folded into
 	 * one `steps` group, even a run of one, so a run keeps its key as it grows.
-	 * Silent tools draw nothing and never split a run. Pass the turn view (and
-	 * `last`) for each group's `working` and `failed`.
+	 * Silent tools draw nothing and never split a run. Pass the turn view, the
+	 * message's id and `last` for each group's `working` and `failed`:
+	 * `fold(parts, { ...view, messageId: message.id, last })`.
 	 */
 	readonly fold: (
 		parts: readonly ToolPart[],
@@ -89,7 +90,7 @@ export type FoldedCards<S extends CardSchemas> = readonly (
 			readonly kind: 'steps'
 			readonly key: string
 			readonly cards: readonly Card<S>[]
-			/** The turn is busy and a step runs, or the run ends the message (`last`): an activity list says "Working on it". Always false without `busy`. */
+			/** The turn is busy and a step runs, or the run ends the message (`last`): an activity list says "Working on it". Always false without `busy`, and in an older answer than `latestAssistantId`. */
 			readonly working: boolean
 			/** How many steps failed (`toolPartStatus`). Without `busy`, a step without a result counts as running. */
 			readonly failed: number
@@ -193,11 +194,18 @@ export function createCardRegistry<const S extends CardSchemas>(
 						failed: number
 				  }
 			)[] = []
-			const busy = options.busy === true
-			const status = {
+			const { last, ...given } = options
+			const status: ToolPartStatusOptions = {
+				...given,
 				busy: options.busy ?? true,
 				waiting: options.waiting ?? false
 			}
+			// The turn's `busy` speaks for the newest answer only.
+			const busy =
+				options.busy === true &&
+				(options.messageId === undefined ||
+					options.latestAssistantId === undefined ||
+					options.messageId === options.latestAssistantId)
 
 			for (const part of parts) {
 				const card = resolve(part)
@@ -229,7 +237,7 @@ export function createCardRegistry<const S extends CardSchemas>(
 				const statuses = item.cards.map((card) =>
 					toolPartStatus(card.part, status)
 				)
-				const endsMessage = options.last === true && index === folded.length - 1
+				const endsMessage = last === true && index === folded.length - 1
 
 				item.working = busy && (endsMessage || statuses.includes('running'))
 				item.failed = statuses.filter((entry) => entry === 'failed').length

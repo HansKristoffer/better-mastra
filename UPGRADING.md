@@ -18,13 +18,20 @@ Each name must appear on one line. With npm, `npm ls @mastra/core zod ai` shows 
 
 No export was removed or renamed, and no existing union requires new switch cases.
 
+### Default behaviour changes
+
+- **`fold` counts what `toolPartStatus` counts.** `registry.fold(parts, view)` read each step with only `busy` and `waiting`, so a step the session marked `expired` or `movedOn` (`changeMarks`) counted as waiting, not failed, and the group's `failed` could disagree with the step's own card. It now passes `changeMarks` (and `messageId`, `latestAssistantId`) on. Check afterwards: an activity list over an approval the server no longer has shows it as failed.
+
 ### Worth adopting
 
 - **Pass the message to `toolPartStatus`.** The turn view's `busy` and `waiting` are about the newest answer, so a call cut off in an older answer (no result) read `running` while a new answer streamed. Pass the part's message and the newest answer's id, which the view already carries:
 
   ```ts
   toolPartStatus(part, { ...view, messageId: message.id })
+  registry.fold(parts, { ...view, messageId: message.id, last })
   ```
+
+  In an older answer, `fold` keeps each group's `working` false.
 
   Check afterwards: send a message after an answer that was cut off mid-call. The old call reads `failed`, and the new answer's calls still read `running`.
 
