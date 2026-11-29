@@ -13,6 +13,7 @@ import {
 	type RestoredDraft,
 	type ToolPart
 } from '../client/index.js'
+import type { ToolPartsProps } from './index.js'
 
 // happy-dom brings its own streams; the AI SDK pipes Bun's.
 const native = {
@@ -431,6 +432,46 @@ describe('ToolParts', () => {
 
 		expect(render(true)).toBe('<p>true:1</p>')
 		expect(render(false)).toBe('<p>false:2</p>')
+	})
+
+	test('reads change marks and an older answer the way toolPartStatus does', () => {
+		const registry = createCardRegistry({
+			schemas: {},
+			toolCard: () => undefined
+		})
+		const part = (toolCallId: string, state: string) =>
+			({
+				type: 'dynamic-tool',
+				toolName: 'search',
+				toolCallId,
+				state,
+				input: {}
+			}) as ToolPart
+		const render = (props: Partial<ToolPartsProps<Record<never, never>>>) =>
+			renderToStaticMarkup(
+				createElement(ToolParts<Record<never, never>>, {
+					parts: [
+						part('s1', 'approval-requested'),
+						part('s2', 'input-available')
+					],
+					registry,
+					cards: { generic: () => null },
+					Steps: ({ working, failed }) =>
+						createElement('p', null, `${working}:${failed}`),
+					...props
+				})
+			)
+
+		expect(render({ busy: true })).toBe('<p>true:0</p>')
+		expect(
+			render({ busy: true, changeMarks: new Map([['s1', 'expired']]) })
+		).toBe('<p>true:1</p>')
+		expect(
+			render({ busy: true, messageId: 'a1', latestAssistantId: 'a2' })
+		).toBe('<p>false:1</p>')
+		expect(
+			render({ busy: true, messageId: 'a2', latestAssistantId: 'a2' })
+		).toBe('<p>true:0</p>')
 	})
 
 	test("takes an app's own fold that leaves out working and failed", () => {

@@ -33,6 +33,7 @@ import type {
 	Card,
 	CardRegistry,
 	CardSchemas,
+	ChangeMark,
 	ChatSession,
 	ChatSessionSnapshot,
 	ChatSessions,
@@ -161,6 +162,12 @@ export interface ToolPartsProps<S extends CardSchemas> {
 	readonly busy?: boolean
 	/** The turn view's `waiting`. */
 	readonly waiting?: boolean
+	/** The turn view's `changeMarks`: a step the session marked counts as `toolPartStatus` reads it. */
+	readonly changeMarks?: ReadonlyMap<string, ChangeMark>
+	/** The id of the message these parts are in. With `latestAssistantId`, an older answer ignores `busy` and `waiting`. */
+	readonly messageId?: string | undefined
+	/** The turn view's `latestAssistantId`. */
+	readonly latestAssistantId?: string | undefined
 	/** These parts end the message, so the last run of steps stays `working` while busy. */
 	readonly last?: boolean
 }
@@ -581,6 +588,12 @@ const ToolPartsImpl = defineComponent({
 		},
 		busy: { type: Boolean, default: undefined },
 		waiting: { type: Boolean, default: undefined },
+		changeMarks: {
+			type: Map as PropType<ReadonlyMap<string, ChangeMark>>,
+			default: undefined
+		},
+		messageId: { type: String, default: undefined },
+		latestAssistantId: { type: String, default: undefined },
 		last: { type: Boolean, default: false }
 	},
 	setup(props) {
@@ -599,6 +612,11 @@ const ToolPartsImpl = defineComponent({
 					.fold(props.parts, {
 						...(props.busy === undefined ? {} : { busy: props.busy }),
 						...(props.waiting === undefined ? {} : { waiting: props.waiting }),
+						...(props.changeMarks === undefined
+							? {}
+							: { changeMarks: props.changeMarks }),
+						messageId: props.messageId,
+						latestAssistantId: props.latestAssistantId,
 						last: props.last
 					})
 					.map((item) => {

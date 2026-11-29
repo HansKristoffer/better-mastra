@@ -24,6 +24,7 @@ import {
 } from '../client/index.js'
 import {
 	ToolParts,
+	type ToolPartsProps,
 	useChatComposer,
 	useAttachmentDraft,
 	useChatSession,
@@ -565,6 +566,52 @@ describe('ToolParts', () => {
 
 		expect(await render(true)).toBe('<p>true:1</p>')
 		expect(await render(false)).toBe('<p>false:2</p>')
+	})
+
+	test('reads change marks and an older answer the way toolPartStatus does', async () => {
+		const registry = createCardRegistry({
+			schemas: {},
+			toolCard: () => undefined
+		})
+		const part = (toolCallId: string, state: string) =>
+			({
+				type: 'dynamic-tool',
+				toolName: 'search',
+				toolCallId,
+				state,
+				input: {}
+			}) as ToolPart
+		const render = async (
+			props: Partial<ToolPartsProps<Record<never, never>>>
+		) =>
+			(
+				await renderToString(
+					createSSRApp(() =>
+						h(ToolParts, {
+							parts: [
+								part('s1', 'approval-requested'),
+								part('s2', 'input-available')
+							],
+							registry,
+							cards: { generic: () => null },
+							steps: (stepProps: { working: boolean; failed: number }) =>
+								h('p', `${stepProps.working}:${stepProps.failed}`),
+							...props
+						})
+					)
+				)
+			).replace(/<!--.*?-->/g, '')
+
+		expect(await render({ busy: true })).toBe('<p>true:0</p>')
+		expect(
+			await render({ busy: true, changeMarks: new Map([['s1', 'expired']]) })
+		).toBe('<p>true:1</p>')
+		expect(
+			await render({ busy: true, messageId: 'a1', latestAssistantId: 'a2' })
+		).toBe('<p>false:1</p>')
+		expect(
+			await render({ busy: true, messageId: 'a2', latestAssistantId: 'a2' })
+		).toBe('<p>true:0</p>')
 	})
 
 	test("takes an app's own fold that leaves out working and failed", async () => {
