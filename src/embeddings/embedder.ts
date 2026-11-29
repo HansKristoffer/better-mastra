@@ -173,6 +173,12 @@ export type EmbedderOptions<
 	 * `budgetMs`.
 	 */
 	queryTimeoutMs?: number
+	/**
+	 * Retries of a query's request after a retryable failure (a 429 or 5xx),
+	 * on top of the first try. Documents keep the AI SDK's own. Default 2, the
+	 * AI SDK's.
+	 */
+	queryMaxRetries?: number
 	logger?: Logger
 }
 
@@ -360,6 +366,9 @@ export function createEmbedder<
 				model: input.model,
 				value,
 				...callOptions,
+				...(input.queryMaxRetries !== undefined && {
+					maxRetries: input.queryMaxRetries
+				}),
 				...(signals.length > 0 && { abortSignal: AbortSignal.any(signals) })
 			}).then((result) => {
 				checked(result.embedding)

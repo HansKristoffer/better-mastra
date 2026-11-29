@@ -131,6 +131,39 @@ describe('embedQuery', () => {
 	})
 })
 
+describe('queryMaxRetries', () => {
+	const overloaded = mock(async () => {
+		throw new APICallError({
+			message: 'Overloaded',
+			url: 'https://api.example.com/v1/embeddings',
+			requestBodyValues: {},
+			statusCode: 503,
+			// Retried at once, so the test doesn't wait out the backoff.
+			responseHeaders: { 'retry-after-ms': '0' }
+		})
+	})
+	const down = new MockEmbeddingModelV4({ doEmbed: overloaded as never })
+
+	beforeEach(() => overloaded.mockClear())
+
+	test("sets a query's retries on its own, and documents keep theirs", async () => {
+		const queries = createEmbedder({ model: down, queryMaxRetries: 0 })
+		await expect(queries.embedQuery('busy')).rejects.toThrow('Overloaded')
+		expect(overloaded).toHaveBeenCalledTimes(1)
+
+		overloaded.mockClear()
+		await expect(queries.embedMany(['busy'])).rejects.toThrow('Overloaded')
+		expect(overloaded).toHaveBeenCalledTimes(3)
+	})
+
+	test("defaults to the AI SDK's two retries", async () => {
+		await expect(
+			createEmbedder({ model: down }).embedQuery('busy')
+		).rejects.toThrow('Overloaded')
+		expect(overloaded).toHaveBeenCalledTimes(3)
+	})
+})
+
 describe('embedQuery types', () => {
 	test('ReturnType reads the signature without options, and each call resolves its own', async () => {
 		type Queries = ReturnType<typeof embedder>
