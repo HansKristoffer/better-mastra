@@ -9,9 +9,9 @@ import { isRecord } from 'hanzio'
 // TYPES
 
 export interface DescribeToolInputOptions {
-	/** The most lines (default 6). */
+	/** The most lines (default 6). `Infinity` for every field. */
 	readonly limit?: number
-	/** The longest value, clipped with `…` (default 80 characters). */
+	/** The longest value, clipped with `…` (default 80 characters). `Infinity` never clips. */
 	readonly maxLength?: number
 	/** Fields to leave out, such as an idempotency key. */
 	readonly omit?: readonly string[]
