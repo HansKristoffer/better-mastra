@@ -2,6 +2,31 @@
 
 A release with a breaking or wiring change has upgrade notes in [UPGRADING.md](./UPGRADING.md), which ships beside this file: the removed exports with their replacements, the wiring as code, and a check for duplicate peers.
 
+## [0.13.0](https://github.com/HansKristoffer/better-mastra/compare/v0.12.0...v0.13.0) (2026-11-29)
+
+
+### Features
+
+* **client:** export foldToolParts ([94e832b](https://github.com/HansKristoffer/better-mastra/commit/94e832b15faddafae44b49913d67d2f52a0fa3ee))
+* **client:** scope toolPartStatus to its message ([9712842](https://github.com/HansKristoffer/better-mastra/commit/97128425b9ec14bd6d2adbe8a178d84d31ffb1a4))
+* **embeddings:** add onBatch to embedMany ([90ae585](https://github.com/HansKristoffer/better-mastra/commit/90ae585bc04fd237299885ddf824e1391fc1f5c3))
+* **embeddings:** add onRequest timing hook ([181a2b6](https://github.com/HansKristoffer/better-mastra/commit/181a2b69b5202df56eca70c8b210eb90937be1d3))
+* **embeddings:** add queryMaxRetries ([9eb93a4](https://github.com/HansKristoffer/better-mastra/commit/9eb93a4b52b09d9564417c87d4e497f516185058))
+* rollout follow-ups for embeddings, tool status, composer, admission and hanzio 5 ([6c954a1](https://github.com/HansKristoffer/better-mastra/commit/6c954a125a3f39a00443a5a0b8a028cb03ebfe60))
+* **usage:** admitUserRequest sends its script by SHA over a raw redis client ([6e0e50c](https://github.com/HansKristoffer/better-mastra/commit/6e0e50c70b2c2aec3ae1906df8aa64e205cbfd7e))
+* **vue,react:** pass change marks and the message to ToolParts ([f339cf8](https://github.com/HansKristoffer/better-mastra/commit/f339cf88f494699723132a6a0ce8aa053c2ac0ea))
+* **vue,react:** useChatComposer queue option ([c574185](https://github.com/HansKristoffer/better-mastra/commit/c5741850947bb2274022c51cdfb65e1518c00c4f))
+
+
+### Bug Fixes
+
+* **client:** copy a pushed answer so tool parts re-render when their result arrives ([a5604e6](https://github.com/HansKristoffer/better-mastra/commit/a5604e62226971e8326552467faa76dac8d23e51))
+* **client:** count change marks in fold ([0cdedd0](https://github.com/HansKristoffer/better-mastra/commit/0cdedd0ec6dd2acd911495c3694183c56ec4a31c))
+* **client:** re-render tool cards when their result arrives ([14f2f72](https://github.com/HansKristoffer/better-mastra/commit/14f2f72e01aab17f7dd5ca5a0a12fb5d960d718a))
+* **deps:** depend on hanzio ^5.0.0 ([d94bf8c](https://github.com/HansKristoffer/better-mastra/commit/d94bf8c01cdd688b8de21aa88d4f4eec59d990ed))
+* **embeddings:** reject non-finite vector values ([246dab2](https://github.com/HansKristoffer/better-mastra/commit/246dab2ca6ba72dc49c9224977c8e7c0953f8cc0))
+* **turn:** run async refinements on the chat body schema ([120ef80](https://github.com/HansKristoffer/better-mastra/commit/120ef808188448e52d0d7578cd7915c3681cedc8))
+
 ## [0.12.0](https://github.com/HansKristoffer/better-mastra/compare/v0.11.0...v0.12.0) (2026-11-28)
 
 
