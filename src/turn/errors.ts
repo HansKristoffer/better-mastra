@@ -1,12 +1,8 @@
-import { chatErrorStatuses } from '../protocol/index.js'
+import { type ChatErrorRefusal, chatErrorStatuses } from '../protocol/index.js'
 import type { ChatRefusal } from './types.js'
 
 /** The refusal's code and HTTP status, and when to try again if it says. */
-export function chatRefusal(refusal: ChatRefusal): {
-	readonly code: string
-	readonly status: number
-	readonly retryAfterSeconds?: number
-} {
+export function chatRefusal(refusal: ChatRefusal): ChatErrorRefusal {
 	return typeof refusal === 'string'
 		? { code: refusal, status: chatErrorStatuses[refusal] }
 		: refusal

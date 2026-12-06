@@ -252,8 +252,8 @@ export function createHarness(
 				held.delete(threadId)
 			}
 		},
-		prepare: async ({ scope, threadKey }) => ({
-			requestContext: requestContext.create(scope, threadKey),
+		prepare: async ({ scope }) => ({
+			requestContext: requestContext.create(scope),
 			plan: {
 				instructions: 'Stable instructions.',
 				signal: 'Now on the budget page.',

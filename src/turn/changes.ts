@@ -12,31 +12,20 @@ import type { RequestContext } from '@mastra/core/request-context'
 import { isToolUIPart, type UIMessage } from 'ai'
 import { sortBy, typedSwitch } from 'hanzio'
 
-import { APPROVAL_ID_SEPARATOR } from '../protocol/index.js'
+import type { z } from 'zod'
+
+import {
+	APPROVAL_ID_SEPARATOR,
+	type pendingChangeSchema
+} from '../protocol/index.js'
 import type { ChatResume, ThreadKey } from './types.js'
 
-export { APPROVAL_ID_SEPARATOR }
-
-/** A change waiting for the user, found with `listSuspendedRuns`. */
-export type PendingChange =
-	| {
-			readonly kind: 'approval'
-			readonly runId: string
-			readonly toolCallId: string
-			readonly toolName: string
-			/** The id the client answers with `addToolApprovalResponse`. */
-			readonly approvalId: string
-			/** Arguments the model supplied for the tool call, when stored in the suspended run. */
-			readonly input?: unknown
-	  }
-	| {
-			/** A tool that suspended its run, with what it suspended with. */
-			readonly kind: 'suspended'
-			readonly runId: string
-			readonly toolCallId: string
-			readonly toolName: string
-			readonly payload: unknown
-	  }
+/**
+ * A change waiting for the user, found with `listSuspendedRuns`: an approval
+ * the client answers with `addToolApprovalResponse` by its `approvalId`, or a
+ * tool that suspended its run with `payload`.
+ */
+export type PendingChange = z.output<typeof pendingChangeSchema>
 
 /** How the request relates to the changes waiting in the thread. */
 export type TurnChanges =

@@ -45,7 +45,7 @@ export async function measurePromptBudget(
 }
 
 /** Each tool's name, description and JSON Schema as the model receives them, in characters. */
-export async function measureToolSchemas(
+async function measureToolSchemas(
 	tools: ToolsInput
 ): Promise<Record<string, number>> {
 	const sizes: Record<string, number> = {}

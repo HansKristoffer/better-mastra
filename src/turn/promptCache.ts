@@ -46,17 +46,13 @@ export function cacheMarkerFor(
 	return ttl === '1h' ? CACHE_MARKER_1H : CACHE_MARKER
 }
 
-const wrappedModels5m = new WeakMap<LanguageModelObject, LanguageModelObject>()
-const wrappedModels1h = new WeakMap<LanguageModelObject, LanguageModelObject>()
+const wrappedModels = new WeakMap<LanguageModelObject, LanguageModelObject>()
 
-/** The model with the conversation markers added to the prompt of every call it makes. Memoized per `(model, ttl)`. */
+/** The model with the conversation markers added to the prompt of every call it makes. Memoized per model. */
 export function withConversationCache(
-	model: LanguageModelObject,
-	options: { readonly ttl?: PromptCacheTtl } = {}
+	model: LanguageModelObject
 ): LanguageModelObject {
-	const ttl = options.ttl ?? '5m'
-	const cache = ttl === '1h' ? wrappedModels1h : wrappedModels5m
-	const cached = cache.get(model)
+	const cached = wrappedModels.get(model)
 	if (cached) return cached
 
 	const wrapped = wrapLanguageModel({
@@ -64,11 +60,11 @@ export function withConversationCache(
 		middleware: {
 			transformParams: async ({ params }) => ({
 				...params,
-				prompt: markConversationForCache(params.prompt, ttl)
+				prompt: markConversationForCache(params.prompt)
 			})
 		}
 	})
-	cache.set(model, wrapped)
+	wrappedModels.set(model, wrapped)
 	return wrapped
 }
 

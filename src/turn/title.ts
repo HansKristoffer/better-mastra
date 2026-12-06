@@ -1,4 +1,4 @@
-import type { MastraMemory } from '@mastra/core/memory'
+import type { MastraMemory, StorageThreadType } from '@mastra/core/memory'
 import type { UIMessage } from 'ai'
 import { normalizeWhitespace } from 'hanzio'
 
@@ -28,36 +28,51 @@ export function deriveThreadTitle(
 }
 
 /**
+ * Whether the turn has a title the thread lacks (a later turn never renames
+ * it) or a metadata value the thread does not hold yet. A thread that does
+ * not exist needs whatever the turn gives.
+ */
+export function needsThreadMetadata(
+	thread: StorageThreadType | null,
+	title: string | null | undefined,
+	metadata: Readonly<Record<string, unknown>> | undefined
+): boolean {
+	const needsTitle = Boolean(title) && !thread?.title?.trim()
+
+	return (
+		needsTitle ||
+		Object.entries(metadata ?? {}).some(
+			([key, value]) => thread?.metadata?.[key] !== value
+		)
+	)
+}
+
+/**
  * Fills in what the caller's thread keeps from its turns: a title, when it has
- * none yet (a later turn never renames it), and the turn's metadata values
- * (its model arm, its prompt version) over the stored ones. Writes only when
- * something changed; returns whether it wrote.
+ * none yet, and the turn's metadata values (its model arm, its prompt version)
+ * over the stored ones. Writes only when something is missing.
  */
 export async function persistThreadMetadata(input: {
 	readonly memory: Pick<MastraMemory, 'getThreadById' | 'updateThread'>
 	readonly key: ThreadKey
-	readonly title?: string | null
+	readonly title: string | null
 	readonly metadata?: Readonly<Record<string, unknown>>
-}): Promise<boolean> {
+}): Promise<void> {
 	const thread = await input.memory.getThreadById({
 		threadId: input.key.threadId
 	})
 
-	if (!thread || thread.resourceId !== input.key.resourceId) return false
+	if (
+		!thread ||
+		thread.resourceId !== input.key.resourceId ||
+		!needsThreadMetadata(thread, input.title, input.metadata)
+	) {
+		return
+	}
 
-	const stored = thread.metadata ?? {}
-	const storedTitle = thread.title?.trim()
-	const title = storedTitle || input.title || ''
-	const metadata = { ...stored, ...input.metadata }
-	const changed =
-		title !== (storedTitle ?? '') ||
-		Object.entries(input.metadata ?? {}).some(
-			([key, value]) => stored[key] !== value
-		)
-
-	if (!changed) return false
-
-	await input.memory.updateThread({ id: thread.id, title, metadata })
-
-	return true
+	await input.memory.updateThread({
+		id: thread.id,
+		title: thread.title?.trim() || input.title || '',
+		metadata: { ...thread.metadata, ...input.metadata }
+	})
 }

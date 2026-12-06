@@ -37,11 +37,11 @@ describe('the chat turn on the direct Anthropic route', () => {
 			const model = anthropicRoute('test-key').model('claude-sonnet-5-5')
 			const harness = createHarness({
 				overrides: {
-					prepare: async ({ scope, threadKey }) => {
+					prepare: async ({ scope }) => {
 						const { requestContext } = await import('./turnFixtures.test.js')
 
 						return {
-							requestContext: requestContext.create(scope, threadKey),
+							requestContext: requestContext.create(scope),
 							plan: {
 								instructions,
 								signal: 'Now on the budget page.',
