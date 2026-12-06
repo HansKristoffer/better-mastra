@@ -17,13 +17,7 @@ export {
 } from '../protocol/index.js'
 export type { ToolSettledEvent, TurnSummary } from './observer.js'
 export { LAST_STEP_SIGNAL } from './processors.js'
-export {
-	CACHE_MARKER,
-	CACHE_MARKER_1H,
-	cacheMarkerFor,
-	markConversationForCache,
-	withConversationCache
-} from './promptCache.js'
+export { CACHE_MARKER, withConversationCache } from './promptCache.js'
 export {
 	createReplySuggestionsAgent,
 	replySuggestionsSchema,

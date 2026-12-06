@@ -19,7 +19,7 @@ import {
 import { markDryRun } from './dryRun.js'
 import { buildToolManifest, renderToolManifestSource } from './manifest.js'
 import { toJsonProjection } from './projection.js'
-import { toolInputSchema } from './toolInputSchema.js'
+import { compactTool, toolInputSchema } from './toolInputSchema.js'
 
 function contextFor(values: Record<string, unknown>): RequestContext {
 	return new RequestContext(Object.entries(values))
@@ -506,5 +506,93 @@ describe('buildClientActionTools', () => {
 		expect(tools.saveWorkflow?.id).toBe('saveWorkflow')
 		expect(tools.saveWorkflow?.requireApproval).toBe(true)
 		expect(tools.saveWorkflow?.execute).toBeUndefined()
+	})
+})
+
+describe('compactTool on external tools', () => {
+	test('strips verbose Zod string regexes while keeping runtime validation intact', async () => {
+		const raw = createTool({
+			id: 'customer_get',
+			description: 'Gets a customer.',
+			inputSchema: z.object({
+				id: z.string().uuid(),
+				email: z.string().email(),
+				createdAt: z.string().datetime()
+			}),
+			execute: async (input) => input
+		})
+
+		const compacted = compactTool(raw)
+		expect(compactTool(raw)).toBe(compacted) // WeakMap-memoized
+
+		const standard = (
+			compacted.inputSchema as unknown as {
+				'~standard': {
+					jsonSchema: {
+						input: (o: { target: string }) => Record<string, unknown>
+					}
+					validate: (
+						v: unknown
+					) => { issues?: unknown[] } | Promise<{ issues?: unknown[] }>
+				}
+			}
+		)['~standard']
+		const json = standard.jsonSchema.input({ target: 'draft-2020-12' })
+		const serialized = JSON.stringify(json)
+		expect(serialized).not.toContain('pattern')
+		expect(serialized).toContain('date-time')
+
+		// Runtime validation still rejects invalid values
+		const invalid = await standard.validate({
+			id: 'not-a-uuid',
+			email: 'bad',
+			createdAt: 'nope'
+		})
+		expect(invalid.issues?.length).toBeGreaterThan(0)
+	})
+})
+
+describe('memoizePerTurn', () => {
+	test('defineTool memoizes reads per turn until a write runs', async () => {
+		let readCalls = 0
+		const readTool = defineTool({
+			tier: 'read',
+			memoizePerTurn: true,
+			tool: {
+				id: 'items_list',
+				description: 'Lists items.',
+				inputSchema: z.object({ filter: z.string() }),
+				execute: async ({ filter }: { filter: string }) => {
+					readCalls += 1
+					return { filter, payload: 'x'.repeat(120) }
+				}
+			}
+		})
+		const writeTool = defineTool({
+			tier: 'write',
+			tool: {
+				id: 'items_update',
+				description: 'Updates items.',
+				inputSchema: z.object({}),
+				execute: async () => ({ updated: true })
+			}
+		})
+
+		const ctx = new RequestContext()
+		const first = await readTool.tool.execute?.({ filter: 'open' }, {
+			requestContext: ctx
+		} as never)
+		const second = await readTool.tool.execute?.({ filter: 'open' }, {
+			requestContext: ctx
+		} as never)
+		expect(readCalls).toBe(1)
+		expect(second).toEqual(first)
+
+		// A write in the same turn invalidates the per-turn read cache
+		await writeTool.tool.execute?.({}, { requestContext: ctx } as never)
+		await readTool.tool.execute?.({ filter: 'open' }, {
+			requestContext: ctx
+		} as never)
+		expect(readCalls).toBe(2)
 	})
 })

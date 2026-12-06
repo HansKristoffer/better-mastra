@@ -23,7 +23,6 @@ export {
 	type ResumableLogger,
 	type ResumableRedis,
 	type StreamEntry,
-	toEmbeddingCache,
 	type UpstashRedisLike,
 	upstashRedis
 } from './redis.js'

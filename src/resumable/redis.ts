@@ -109,24 +109,6 @@ function fromSend(
 	}
 }
 
-/** Wraps a store whose `set` takes milliseconds as an `EmbeddingCache`, whose `set` takes seconds. */
-export function toEmbeddingCache(redis: {
-	get(key: string): Promise<string | null>
-	set(key: string, value: string, ttlMs: number): Promise<unknown>
-}): {
-	readonly get: (key: string) => Promise<string | null>
-	readonly set: (
-		key: string,
-		value: string,
-		ttlSeconds: number
-	) => Promise<unknown>
-} {
-	return {
-		get: (key) => redis.get(key),
-		set: (key, value, ttlSeconds) => redis.set(key, value, ttlSeconds * 1_000)
-	}
-}
-
 const xreadArgs = (key: string, afterId: string, blockMs: number) => [
 	'BLOCK',
 	String(blockMs),

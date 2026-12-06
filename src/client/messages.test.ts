@@ -511,3 +511,33 @@ describe('pending changes', () => {
 		expect(pendingApproval(turn)).toBe(approval as PendingApproval)
 	})
 })
+
+describe('toMessageBlocks options', () => {
+	test('toMessageBlocks optionally includes reasoning, files, and merges text', () => {
+		const msg = {
+			id: 'm1',
+			role: 'assistant' as const,
+			parts: [
+				{
+					type: 'reasoning' as const,
+					text: 'Thinking...',
+					state: 'done' as const
+				},
+				{ type: 'text' as const, text: 'Hello ' },
+				{ type: 'text' as const, text: 'world' },
+				{
+					type: 'file' as const,
+					url: 'https://example.com/a.pdf',
+					mediaType: 'application/pdf'
+				}
+			]
+		}
+		const blocks = toMessageBlocks(msg, {
+			includeReasoning: true,
+			includeFiles: true,
+			mergeText: true
+		})
+		expect(blocks.map((b) => b.kind)).toEqual(['reasoning', 'text', 'file'])
+		expect(blocks[1]).toMatchObject({ kind: 'text', text: 'Hello world' })
+	})
+})

@@ -3,7 +3,7 @@ import { createTool } from '@mastra/core/tools'
 import { z } from 'zod'
 
 import { defineModelArms, threadBucket } from './modelArms.js'
-import { measurePromptBudget } from './promptBudget.js'
+import { diffPromptPrefixes, measurePromptBudget } from './promptBudget.js'
 import { promptVersion } from './promptVersion.js'
 import { deriveThreadTitle } from './title.js'
 import type { TurnFinishedEvent } from './runChatTurn.js'
@@ -183,5 +183,43 @@ describe('the turn metadata and scoring', () => {
 		expect(await countReadsAfterFinish({}, 1)).toBe(1)
 		// A thread that has its title needs nothing more
 		expect(await countReadsAfterFinish({}, 2)).toBe(0)
+	})
+})
+
+describe('diffPromptPrefixes', () => {
+	test('reports zero drift when prefixes match and pinpoints tool/instruction diffs when they diverge', async () => {
+		const toolA = createTool({
+			id: 'a',
+			description: 'A',
+			inputSchema: z.object({}),
+			execute: async () => 'a'
+		})
+		const toolB = createTool({
+			id: 'b',
+			description: 'B',
+			inputSchema: z.object({}),
+			execute: async () => 'b'
+		})
+		const toolC = createTool({
+			id: 'c',
+			description: 'C',
+			inputSchema: z.object({}),
+			execute: async () => 'c'
+		})
+
+		const a = {
+			instructions: ['Shared rules', 'Org rules'],
+			tools: { a: toolA, b: toolB }
+		}
+		expect((await diffPromptPrefixes(a, { ...a })).cacheStable).toBe(true)
+
+		const diff = await diffPromptPrefixes(a, {
+			instructions: ['Shared rules', 'Other org'],
+			tools: { a: toolA, c: toolC }
+		})
+		expect(diff.cacheStable).toBe(false)
+		expect(diff.firstChangedBlockIndex).toBe(1)
+		expect(diff.addedTools).toEqual(['c'])
+		expect(diff.removedTools).toEqual(['b'])
 	})
 })

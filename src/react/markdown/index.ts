@@ -42,7 +42,7 @@ import {
 	type WordFadeTracker,
 	type WordToken,
 	WORD_FADE_MS
-} from '../../client/index.js'
+} from '../../client/reveal.js'
 import { useWordReveal } from '../index.js'
 
 // TYPES

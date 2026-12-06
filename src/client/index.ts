@@ -3,7 +3,6 @@ export {
 	type AttachmentRefs,
 	type AttachmentRefsOptions,
 	attachmentRefs,
-	CLIENT_ACTION_DISPATCHER_TOOL,
 	type ChatErrors,
 	type ClientToolDef,
 	defineChatErrors,
@@ -53,11 +52,6 @@ export {
 	createChatFetch
 } from './fetch.js'
 export {
-	configureSafeMarkdownIt,
-	type MarkdownItLike,
-	type SafeMarkdownOptions
-} from './markdown.js'
-export {
 	isShowingProgress,
 	joinResumedAnswers,
 	type MessageBlock,
@@ -96,17 +90,12 @@ export {
 	resumeOnVisible
 } from './resume.js'
 export {
-	createWordFadeTracker,
-	isSafeUrl,
 	isWebUrl,
 	markdownParagraphs,
 	REVEAL_CATCH_UP_STEPS,
 	REVEAL_STEP_MS,
-	splitWordTokens,
 	trimIncompleteMarkdown,
-	WORD_FADE_MS,
-	type WordFadeTracker,
-	type WordToken
+	WORD_FADE_MS
 } from './reveal.js'
 export {
 	createScreenContextStack,

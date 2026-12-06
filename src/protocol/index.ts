@@ -68,9 +68,6 @@ export function toReplySuggestions(
 	return replies.slice(0, REPLY_SUGGESTIONS_MAX)
 }
 
-/** Default tool name for the cache-stable single-tool client action dispatcher. */
-export const CLIENT_ACTION_DISPATCHER_TOOL = 'run_page_action'
-
 /** `@mastra/ai-sdk` names an approval `<runId>::<toolCallId>` and reads its answer back by that id. */
 export const APPROVAL_ID_SEPARATOR = '::'
 
