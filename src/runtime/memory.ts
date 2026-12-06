@@ -67,19 +67,11 @@ export function createMemory(input: {
 	 * Observer call. Defaults to `true`.
 	 */
 	bufferOnIdle?: boolean
-	/**
-	 * Multiplier (>= 1) or token count above which synchronous blocking
-	 * observation is allowed when async buffering hasn't finished yet.
-	 */
-	blockAfter?: number
 	// biome-ignore lint/suspicious/noExplicitAny: extractors may use any schema
 	extract?: Extractor<any>[]
-	/** Retries of the Observer and the Reflector; Mastra defaults to 8. */
-	maxRetries?: number
 	options?: MemoryConfig
 }) {
 	const { observer, storage } = input
-	const maxRetries = input.maxRetries ?? 0
 	const outputCap = (tokens: number | undefined) =>
 		tokens ? { modelSettings: { maxOutputTokens: tokens } } : {}
 
@@ -99,11 +91,8 @@ export function createMemory(input: {
 								messageTokens:
 									input.observationMessageTokens ?? OBSERVATION_MESSAGE_TOKENS,
 								bufferOnIdle: input.bufferOnIdle ?? true,
-								...(input.blockAfter !== undefined && {
-									blockAfter: input.blockAfter
-								}),
 								...outputCap(input.observerMaxOutputTokens),
-								maxRetries,
+								maxRetries: 0,
 								failurePolicy: 'continue',
 								...(input.extract ? { extract: input.extract } : {})
 							},
@@ -113,7 +102,7 @@ export function createMemory(input: {
 									observationTokens: input.reflectionObservationTokens
 								}),
 								...outputCap(input.reflectorMaxOutputTokens),
-								maxRetries,
+								maxRetries: 0,
 								failurePolicy: 'continue'
 							}
 						}
