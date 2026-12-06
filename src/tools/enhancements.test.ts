@@ -4,7 +4,6 @@ import { createTool } from '@mastra/core/tools'
 import { z } from 'zod'
 
 import {
-	CLIENT_ACTION_DISPATCHER_TOOL,
 	configureSafeMarkdownIt,
 	createChatErrorClassifier,
 	defineChatErrors,
@@ -21,14 +20,8 @@ import {
 	markConversationForCache
 } from '../turn/index.js'
 import { admitUserRequest } from '../usage/index.js'
-import {
-	compactTool,
-	createClientActionDispatcherTool,
-	createDeferredToolSupport,
-	defineTool,
-	formatClientActionsSignal,
-	truncateModelOutput
-} from './index.js'
+import { defineTool } from './index.js'
+import { compactTool } from './toolInputSchema.js'
 
 describe('compactTool on external tools', () => {
 	test('strips verbose Zod string regexes while keeping runtime validation intact', async () => {
@@ -70,59 +63,6 @@ describe('compactTool on external tools', () => {
 			createdAt: 'nope'
 		})
 		expect(invalid.issues?.length).toBeGreaterThan(0)
-	})
-})
-
-describe('static page-action dispatcher and signal', () => {
-	test('provides a single stable tool definition and formats available actions as a per-turn signal', () => {
-		const tool = createClientActionDispatcherTool()
-		expect(tool.id).toBe(CLIENT_ACTION_DISPATCHER_TOOL)
-
-		const signal = formatClientActionsSignal([
-			{
-				name: 'filterDeals',
-				description: 'Filters the deal list.',
-				jsonSchema: {
-					type: 'object',
-					properties: {
-						stage: { type: 'string', format: 'uuid', pattern: '^[0-9a-f-]+$' }
-					}
-				}
-			}
-		])
-		expect(signal).toContain('run_page_action')
-		expect(signal).toContain('filterDeals')
-		expect(signal).not.toContain('^[0-9a-f-]+$')
-		expect(formatClientActionsSignal([])).toBe('')
-	})
-})
-
-describe('createDeferredToolSupport', () => {
-	test('selects native Anthropic deferLoading on direct Anthropic routes and processor mode elsewhere', () => {
-		const tool = createTool({
-			id: 'billing_list',
-			description: 'Lists invoices.',
-			inputSchema: z.object({}),
-			execute: async () => []
-		})
-		const entries = [{ name: 'billing_list', tool }]
-
-		const native = createDeferredToolSupport({
-			key: 'cat-1',
-			entries,
-			supportsAnthropicDeferLoading: true
-		})
-		expect(native.inputProcessors).toEqual([])
-		expect(native.tools.search_tools).toBeDefined()
-		expect(native.tools.billing_list).toBeDefined()
-
-		const processor = createDeferredToolSupport({
-			key: 'cat-1',
-			entries,
-			supportsAnthropicDeferLoading: false
-		})
-		expect(processor.inputProcessors).toHaveLength(1)
-		expect(Object.keys(processor.tools)).toEqual(['search_tools'])
 	})
 })
 
@@ -280,11 +220,10 @@ describe('misc DX and reliability helpers', () => {
 		expect(admitted).toEqual({ kind: 'admitted' })
 	})
 
-	test('defineTool caps oversized model output while keeping full execute output, and memoizes reads per turn until a write runs', async () => {
+	test('defineTool memoizes reads per turn until a write runs', async () => {
 		let readCalls = 0
 		const readTool = defineTool({
 			tier: 'read',
-			maxModelOutputChars: 40,
 			memoizePerTurn: true,
 			tool: {
 				id: 'items_list',
@@ -315,16 +254,6 @@ describe('misc DX and reliability helpers', () => {
 		} as never)
 		expect(readCalls).toBe(1)
 		expect(second).toEqual(first)
-
-		// UI card gets full structured output; model gets truncated text
-		expect((first as { payload: string }).payload).toHaveLength(120)
-		const modelOut = readTool.tool.toModelOutput?.(first as never) as {
-			type: string
-			value: string
-		}
-		expect(modelOut.type).toBe('text')
-		expect(modelOut.value).toContain('[Truncated ')
-		expect(truncateModelOutput('short', 40)).toBeUndefined()
 
 		// A write in the same turn invalidates the per-turn read cache
 		await writeTool.tool.execute?.({}, { requestContext: ctx } as never)

@@ -16,24 +16,20 @@ import {
 	typedSwitch,
 	typedSwitchGroup
 } from 'hanzio'
-import { z } from 'zod'
+import type { z } from 'zod'
 import {
 	compactJsonSchema,
-	DATE_FORMATS,
-	NAMED_FORMATS
+	type JsonSchemaObject,
+	withoutProperties
 } from '../protocol/jsonSchema.js'
-
-export { compactJsonSchema }
+import { toModelJsonSchema } from '../protocol/modelJsonSchema.js'
 
 // biome-ignore lint/suspicious/noExplicitAny: any Mastra tool, whatever its schemas.
 type AnyTool = Tool<any, any, any, any, any, any, any>
 
-/** Schemas whose caller explicitly asked for `{ stringChecks: 'full' }` are left untouched by automatic compaction. */
-const FULL_STRING_CHECKS = new WeakSet<object>()
 const COMPACTED_TOOLS = new WeakMap<AnyTool, AnyTool>()
+/** Each schema's compacted copy; a schema made here is its own, as it is compact already. */
 const COMPACTED_SCHEMAS = new WeakMap<object, ToolInputSchema>()
-
-type JsonSchema = Record<string, unknown>
 
 interface ValidationIssue {
 	readonly message: string
@@ -48,18 +44,11 @@ type ValidationResult =
 /** A Standard Schema with JSON Schema attached, the form Mastra accepts as a tool input. */
 export type ToolInputSchema = StandardSchemaWithJSON<unknown>
 
+type Validate = ToolInputSchema['~standard']['validate']
+
 export interface ToolInputSchemaOptions {
 	/** Caps every list, so one change stays one Undo. */
 	readonly maxArrayItems?: number | undefined
-	/**
-	 * What the model is told about a string format. `compact`, the default,
-	 * drops the `pattern` zod writes for a standard format (190 characters for
-	 * a UUID, 330 for a datetime, on every field, on every request) and the
-	 * `format` itself, except a date or time format, which is how the model
-	 * knows what to write. `full` sends zod's JSON Schema as it is. Either way
-	 * the input is validated with the zod schema.
-	 */
-	readonly stringChecks?: 'compact' | 'full' | undefined
 }
 
 /** An ISO datetime that ends in an offset such as `+02:00`, or in no zone at all, not `Z`. */
@@ -67,21 +56,21 @@ const NON_UTC_DATETIME = /^\d{4}-\d{2}-\d{2}T[\d:.]+(?:[+-]\d{2}:?\d{2})?$/
 
 /**
  * A zod object input as a tool input: `z.date()` offered as an ISO string and
- * coerced back before validation, string formats described compactly
- * (`stringChecks`), and with `maxArrayItems` every list capped. Throws for an
- * input that is not an object, a programming error.
+ * coerced back before validation, string formats described compactly, and
+ * with `maxArrayItems` every list capped. Throws for an input that is not an
+ * object, a programming error.
  */
 export function toolInputSchema(
 	schema: z.ZodType,
 	options: ToolInputSchemaOptions = {}
 ): ToolInputSchema {
-	const jsonSchema = toToolJsonSchema(schema, options)
+	const jsonSchema = toModelJsonSchema(schema, options)
 
 	if (jsonSchema.type !== 'object') {
 		throw new Error('A tool must take an object input.')
 	}
 
-	const built = standardSchema(jsonSchema, (value) => {
+	return standardSchema(jsonSchema, (value) => {
 		const input = coerceDateStrings(schema, value)
 		const result = schema['~standard'].validate(input) as
 			ValidationResult | Promise<ValidationResult>
@@ -97,9 +86,6 @@ export function toolInputSchema(
 
 		return issues.length > 0 ? { issues } : { value: input }
 	})
-
-	if (options.stringChecks === 'full') FULL_STRING_CHECKS.add(built)
-	return built
 }
 
 /**
@@ -109,72 +95,31 @@ export function toolInputSchema(
  */
 export function withHiddenInputs(
 	schema: ToolInputSchema,
-	hiddenInputs: readonly string[],
-	options: { readonly maxArrayItems?: number | undefined } = {}
+	hiddenInputs: readonly string[]
 ): ToolInputSchema {
-	const inputCache = new Map<string, JsonSchema>()
-	const outputCache = new Map<string, JsonSchema>()
 	const own = schema['~standard']
-	const cached = (
-		cache: Map<string, JsonSchema>,
-		produce: (
-			jsonOptions: Parameters<typeof own.jsonSchema.input>[0]
-		) => JsonSchema,
-		jsonOptions: Parameters<typeof own.jsonSchema.input>[0]
-	) => {
-		const key = `${jsonOptions.target}\0${jsonOptions.libraryOptions ? JSON.stringify(jsonOptions.libraryOptions) : ''}`
-		let entry = cache.get(key)
-		if (!entry) {
-			entry = withoutHiddenProperties(produce(jsonOptions), hiddenInputs)
-			cache.set(key, entry)
+	const validate = (value: unknown) => {
+		const input = withoutKeys(value, hiddenInputs)
+		const finish = (result: ValidationResult): ValidationResult => {
+			const issues = (result.issues ?? []).filter(
+				(issue) => !isHiddenInputIssue(issue, hiddenInputs)
+			)
+
+			if (issues.length > 0) return { issues }
+
+			return { value: result.issues ? input : result.value }
 		}
-		return entry
+		const result = own.validate(input) as
+			ValidationResult | Promise<ValidationResult>
+
+		return result instanceof Promise ? result.then(finish) : finish(result)
 	}
 
-	const wrapped: ToolInputSchema = {
-		'~standard': {
-			version: 1,
-			vendor: own.vendor,
-			jsonSchema: {
-				input: (jsonOptions) =>
-					cached(inputCache, (opts) => own.jsonSchema.input(opts), jsonOptions),
-				output: (jsonOptions) =>
-					cached(
-						outputCache,
-						(opts) => own.jsonSchema.output(opts),
-						jsonOptions
-					)
-			},
-			validate: (value) => {
-				const input = withoutKeys(value, hiddenInputs)
-				const finish = (result: ValidationResult): ValidationResult => {
-					const own = (result.issues ?? []).filter(
-						(issue) => !isHiddenInputIssue(issue, hiddenInputs)
-					)
-					// A schema from `toolInputSchema` with the same cap already reported the list.
-					const issues = [
-						...own,
-						...findOverlongLists(input, options.maxArrayItems, []).filter(
-							(issue) => !own.some((reported) => isSameIssue(reported, issue))
-						)
-					]
-
-					if (issues.length > 0) return { issues }
-
-					return { value: result.issues ? input : result.value }
-				}
-				const result = own.validate(input) as
-					ValidationResult | Promise<ValidationResult>
-
-				return (
-					result instanceof Promise ? result.then(finish) : finish(result)
-				) as ReturnType<typeof own.validate>
-			}
-		}
-	}
-
-	if (FULL_STRING_CHECKS.has(schema)) FULL_STRING_CHECKS.add(wrapped)
-	return wrapped
+	return mapJsonSchema(
+		schema,
+		(jsonSchema) => withoutProperties(jsonSchema, hiddenInputs),
+		validate as Validate
+	)
 }
 
 /**
@@ -226,65 +171,30 @@ export function coerceDateStrings(
 }
 
 /**
- * Wraps any Standard Schema with JSON Schema (Zod, oRPC `createMastraTool`,
- * `toolInputSchema`, `jsonSchemaInput`) so its emitted JSON Schema is compacted
- * and memoized while keeping its original validator untouched. Respects an
- * explicit `{ stringChecks: 'full' }` opt-out.
+ * Any Standard Schema with JSON Schema (Zod, oRPC `createMastraTool`,
+ * `toolInputSchema`, `jsonSchemaInput`) with its JSON Schema compacted, and
+ * its validator untouched. One copy per schema.
  */
 export function compactToolInputSchema(
-	schema: ToolInputSchema,
-	options: { readonly stringChecks?: 'compact' | 'full' | undefined } = {}
+	schema: ToolInputSchema
 ): ToolInputSchema {
-	if (options.stringChecks === 'full' || FULL_STRING_CHECKS.has(schema)) {
-		return schema
-	}
 	const cached = COMPACTED_SCHEMAS.get(schema)
 	if (cached) return cached
 
-	const own = schema['~standard']
-	if (!own?.jsonSchema) return schema
+	if (!schema['~standard']?.jsonSchema) return schema
 
-	const inputCache = new Map<string, JsonSchema>()
-	const outputCache = new Map<string, JsonSchema>()
-	const read = (
-		cache: Map<string, JsonSchema>,
-		fn: (jsonOptions: Parameters<typeof own.jsonSchema.input>[0]) => JsonSchema,
-		jsonOptions: Parameters<typeof own.jsonSchema.input>[0]
-	) => {
-		const key = `${jsonOptions.target}\0${jsonOptions.libraryOptions ? JSON.stringify(jsonOptions.libraryOptions) : ''}`
-		let entry = cache.get(key)
-		if (!entry) {
-			entry = compactJsonSchema(fn(jsonOptions))
-			cache.set(key, entry)
-		}
-		return entry
-	}
-
-	const wrapped: ToolInputSchema = {
-		'~standard': {
-			version: 1,
-			vendor: own.vendor,
-			validate: (value) => own.validate(value),
-			jsonSchema: {
-				input: (jsonOptions) =>
-					read(inputCache, (opts) => own.jsonSchema.input(opts), jsonOptions),
-				output: (jsonOptions) =>
-					read(outputCache, (opts) => own.jsonSchema.output(opts), jsonOptions)
-			}
-		}
-	}
-	COMPACTED_SCHEMAS.set(schema, wrapped)
-	return wrapped
+	const compacted = mapJsonSchema(schema, compactJsonSchema)
+	COMPACTED_SCHEMAS.set(schema, compacted)
+	return compacted
 }
 
 /**
- * Returns a memoized copy of any Mastra tool with a compacted JSON input schema
- * (works on `orpc-fn` `createMastraTool`, Zod schemas, and raw JSON schemas)
- * while leaving execution and runtime validation untouched.
+ * A copy of any Mastra tool with its JSON input schema compacted (an orpc-fn
+ * `createMastraTool` tool, a zod schema or a raw JSON Schema), with execution
+ * and validation untouched. One copy per tool.
  */
 export function compactTool<T extends AnyTool>(tool: T): T {
 	if (!tool.inputSchema) return tool
-	if (FULL_STRING_CHECKS.has(tool.inputSchema as object)) return tool
 
 	let copy = COMPACTED_TOOLS.get(tool)
 	if (copy) return copy as T
@@ -314,111 +224,64 @@ export function compactTool<T extends AnyTool>(tool: T): T {
 }
 
 /**
- * A JSON Schema as a tool input, such as an MCP tool's `inputSchema`. Compacted
- * by default (`stringChecks: 'compact'`); pass `{ stringChecks: 'full' }` to
- * keep every format and pattern as given. It does not validate: the service
- * behind the tool checks its own input.
+ * A JSON Schema as a tool input, such as an MCP tool's `inputSchema`,
+ * compacted. It does not validate: the service behind the tool checks its
+ * own input.
  */
 export function jsonSchemaInput(
-	schema: Readonly<Record<string, unknown>>,
-	options: { readonly stringChecks?: 'compact' | 'full' | undefined } = {}
+	schema: Readonly<Record<string, unknown>>
 ): ToolInputSchema {
-	const built = standardSchema(compactJsonSchema(schema, options), (value) => ({
-		value
-	}))
-	if (options.stringChecks === 'full') FULL_STRING_CHECKS.add(built)
-	return built
+	return standardSchema(compactJsonSchema(schema), (value) => ({ value }))
 }
 
+/** A schema whose JSON Schema is compact already. */
 function standardSchema(
-	jsonSchema: JsonSchema,
+	jsonSchema: JsonSchemaObject,
 	validate: (value: unknown) => ValidationResult
 ): ToolInputSchema {
-	return {
+	const built: ToolInputSchema = {
 		'~standard': {
 			version: 1,
 			vendor: 'better-mastra',
-			validate: validate as ToolInputSchema['~standard']['validate'],
+			validate: validate as Validate,
 			jsonSchema: { input: () => jsonSchema, output: () => jsonSchema }
 		}
 	}
+	COMPACTED_SCHEMAS.set(built, built)
+	return built
 }
 
-// Zod's own export rejects `z.date()`. Model tools send JSON, so a date is an
-// ISO string, and a union branch that is a `Date` object is dropped because
-// the model can only send its string branch.
-function toToolJsonSchema(
-	schema: z.ZodType,
-	{ maxArrayItems, stringChecks = 'compact' }: ToolInputSchemaOptions
-): JsonSchema {
-	const { $schema: _, ...jsonSchema } = z.toJSONSchema(schema, {
-		io: 'input',
-		target: 'draft-7',
-		unrepresentable: 'any',
-		override: ({ zodSchema, jsonSchema: node }) => {
-			const def = zodSchema._zod.def
-
-			if (def.type === 'date') {
-				node.type = 'string'
-				node.format = 'date-time'
-			}
-
-			if (
-				stringChecks === 'compact' &&
-				typeof node.format === 'string' &&
-				NAMED_FORMATS.includes(node.format)
-			) {
-				delete node.pattern
-
-				if (!DATE_FORMATS.includes(node.format)) delete node.format
-			}
-
-			if (def.type === 'array' && maxArrayItems !== undefined) {
-				const ownMax =
-					typeof node.maxItems === 'number' ? node.maxItems : maxArrayItems
-
-				node.maxItems = Math.min(ownMax, maxArrayItems)
-			}
-
-			if (def.type === 'union') {
-				const isDateBranch = (index: number) =>
-					def.options[index]?._zod.def.type === 'date'
-
-				// Zod writes a union as `anyOf`, or as `oneOf` when it is exclusive.
-				for (const keyword of ['anyOf', 'oneOf'] as const) {
-					const branches = node[keyword]
-
-					if (Array.isArray(branches)) {
-						node[keyword] = branches.filter(
-							(_branch, index) => !isDateBranch(index)
-						)
-					}
-				}
-			}
+/** `schema` with its JSON Schema passed through `transform`, once per target and options, and validated by `validate`, default its own. */
+function mapJsonSchema(
+	schema: ToolInputSchema,
+	transform: (jsonSchema: JsonSchemaObject) => JsonSchemaObject,
+	validate?: Validate
+): ToolInputSchema {
+	const own = schema['~standard']
+	const cache = new Map<string, JsonSchemaObject>()
+	const read = (
+		io: 'input' | 'output',
+		options: Parameters<typeof own.jsonSchema.input>[0]
+	) => {
+		const key = `${io}\0${options.target}\0${options.libraryOptions ? JSON.stringify(options.libraryOptions) : ''}`
+		let entry = cache.get(key)
+		if (!entry) {
+			entry = transform(own.jsonSchema[io](options))
+			cache.set(key, entry)
 		}
-	})
-
-	return jsonSchema
-}
-
-function withoutHiddenProperties(
-	jsonSchema: JsonSchema,
-	hiddenInputs: readonly string[]
-): JsonSchema {
-	const { required, ...rest } = jsonSchema
-	const properties = omit(
-		{ ...(jsonSchema.properties as JsonSchema | undefined) },
-		hiddenInputs
-	)
-
-	const visibleRequired = ((required as string[] | undefined) ?? []).filter(
-		(name) => !hiddenInputs.includes(name)
-	)
+		return entry
+	}
 
 	return {
-		...rest,
-		properties,
-		...(visibleRequired.length > 0 && { required: visibleRequired })
+		'~standard': {
+			version: 1,
+			vendor: own.vendor,
+			validate: validate ?? ((value) => own.validate(value)),
+			jsonSchema: {
+				input: (options) => read('input', options),
+				output: (options) => read('output', options)
+			}
+		}
 	}
 }
 
@@ -484,14 +347,4 @@ function toUtcDatetime(value: string): string {
 		NON_UTC_DATETIME.test(value) && !Number.isNaN(date.getTime())
 
 	return isNonUtcDatetime ? date.toISOString() : value
-}
-
-function isSameIssue(
-	left: { readonly message: string; readonly path?: unknown },
-	right: { readonly message: string; readonly path?: unknown }
-): boolean {
-	return (
-		left.message === right.message &&
-		JSON.stringify(left.path ?? []) === JSON.stringify(right.path ?? [])
-	)
 }
