@@ -2,8 +2,9 @@ import { describe, expect, test } from 'bun:test'
 import type { MastraDBMessage } from '@mastra/core/memory'
 import { InMemoryStore } from '@mastra/core/storage'
 import type { Memory } from '@mastra/memory'
-import { APICallError } from 'ai'
+import { APICallError, simulateReadableStream } from 'ai'
 import { MockLanguageModelV4 } from 'ai/test'
+import { textReply } from '../turn/turnFixtures.test'
 import { createMemory, listExtractor } from './memory'
 
 type ModelCallOptions = Parameters<MockLanguageModelV4['doStream']>[0]
@@ -12,10 +13,6 @@ const KEY = { threadId: 'thread-1', resourceId: 'user-1' }
 const STARTS_AT = new Date('2026-10-01T10:00:00.000Z')
 /** Above Mastra's buffering floor of 6,000 tokens, which a lower per-record threshold falls back from. */
 const TEST_OBSERVATION_THRESHOLD_TOKENS = 6_100
-const USAGE = {
-	inputTokens: { total: 10, noCache: 10, cacheRead: 0, cacheWrite: 0 },
-	outputTokens: { total: 10, text: 10, reasoning: 0 }
-}
 const EXTRACTED = { 'user-goals': { items: ['Save for a holiday'] } }
 
 /** A mock model that streams one text answer, as Mastra's Observer and Reflector call it. */
@@ -26,24 +23,7 @@ function mockModel(
 	return new MockLanguageModelV4({
 		modelId,
 		doStream: async (options) => ({
-			stream: new ReadableStream({
-				start(controller) {
-					controller.enqueue({ type: 'stream-start', warnings: [] })
-					controller.enqueue({ type: 'text-start', id: 'text' })
-					controller.enqueue({
-						type: 'text-delta',
-						id: 'text',
-						delta: answer(options)
-					})
-					controller.enqueue({ type: 'text-end', id: 'text' })
-					controller.enqueue({
-						type: 'finish',
-						finishReason: { unified: 'stop', raw: 'stop' },
-						usage: USAGE
-					})
-					controller.close()
-				}
-			})
+			stream: simulateReadableStream({ chunks: textReply(answer(options)) })
 		})
 	})
 }

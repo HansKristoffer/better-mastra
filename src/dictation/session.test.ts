@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, jest, mock, test } from 'bun:test'
 
+import { flushPromises } from './dictationFixtures.test.js'
 import type { DictationTranscript } from './protocol.js'
 import {
 	DICTATION_FINISH_TIMEOUT_MS,
@@ -421,11 +422,5 @@ function createFakeLifecycle(background: boolean) {
 				listener()
 			}
 		}
-	}
-}
-
-async function flushPromises() {
-	for (let round = 0; round < 5; round++) {
-		await Promise.resolve()
 	}
 }
