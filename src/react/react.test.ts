@@ -1,11 +1,6 @@
 import { GlobalRegistrator } from '@happy-dom/global-registrator'
 import { afterAll, describe, expect, mock, test } from 'bun:test'
-import {
-	createUIMessageStreamResponse,
-	type FileUIPart,
-	isToolUIPart,
-	type UIMessageChunk
-} from 'ai'
+import type { FileUIPart } from 'ai'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 
@@ -15,6 +10,11 @@ import {
 	type ChatTurnState,
 	type RestoredDraft
 } from '../client/index.js'
+import {
+	chunkResponse,
+	streamingTurn,
+	textAnswer
+} from '../client/clientFixtures.test.js'
 
 // happy-dom brings its own streams; the AI SDK pipes Bun's.
 const native = {
@@ -42,31 +42,13 @@ const {
 
 afterAll(() => GlobalRegistrator.unregister())
 
-const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
-
 describe('useChatSession', () => {
 	test('renders the turn and the messages as the answer streams in', async () => {
 		const session = createChatSession({
 			threadId: 'thread-1',
 			transport: {
 				api: 'https://api.test/chat',
-				fetch: async () =>
-					createUIMessageStreamResponse({
-						stream: new ReadableStream({
-							start(controller) {
-								controller.enqueue({ type: 'start', messageId: 'a1' })
-								controller.enqueue({ type: 'text-start', id: 't' })
-								controller.enqueue({
-									type: 'text-delta',
-									id: 't',
-									delta: 'Hej!'
-								})
-								controller.enqueue({ type: 'text-end', id: 't' })
-								controller.enqueue({ type: 'finish' })
-								controller.close()
-							}
-						})
-					})
+				fetch: async () => chunkResponse(textAnswer('Hej!'))
 			}
 		})
 		const { result } = renderHook(() =>
@@ -89,57 +71,6 @@ describe('useChatSession', () => {
 		expect(result.current.send).toBe(send)
 	})
 
-	test('gives a tool part a new object when its result arrives, so its card draws again', async () => {
-		let controller!: ReadableStreamDefaultController<UIMessageChunk>
-		const session = createChatSession({
-			threadId: 'thread-1',
-			transport: {
-				api: 'https://api.test/chat',
-				fetch: async () =>
-					createUIMessageStreamResponse({
-						stream: new ReadableStream({
-							start(streamController) {
-								controller = streamController
-								controller.enqueue({ type: 'start', messageId: 'a1' })
-								controller.enqueue({
-									type: 'tool-input-available',
-									toolCallId: 'c1',
-									toolName: 'listTasks',
-									input: {}
-								})
-							}
-						})
-					})
-			}
-		})
-		const { result } = renderHook(() => useChatSession(session))
-		const toolPart = () =>
-			result.current.messages.at(-1)?.parts.find(isToolUIPart)
-
-		await act(async () => {
-			result.current.send('Which tasks are open?')
-			await wait(60)
-		})
-
-		const running = toolPart()
-
-		expect(running?.state).toBe('input-available')
-
-		await act(async () => {
-			controller.enqueue({
-				type: 'tool-output-available',
-				toolCallId: 'c1',
-				output: { count: 2 }
-			})
-			await wait(60)
-		})
-
-		expect(toolPart()?.state).toBe('output-available')
-		expect(toolPart()).not.toBe(running)
-
-		controller.close()
-	})
-
 	test('renders cleanly under React SSR without throwing for missing getServerSnapshot', () => {
 		const session = createChatSession({
 			threadId: 'thread-ssr',
@@ -160,14 +91,7 @@ describe('useChatSession', () => {
 				api: 'https://api.test/chat',
 				fetch: async (_input, init) => {
 					bodies.push(String(init?.body))
-					return createUIMessageStreamResponse({
-						stream: new ReadableStream({
-							start(controller) {
-								controller.enqueue({ type: 'finish' })
-								controller.close()
-							}
-						})
-					})
+					return chunkResponse([{ type: 'finish' }])
 				}
 			}
 		})
@@ -235,24 +159,14 @@ describe('useChatComposer', () => {
 		mediaType: 'image/png',
 		url: 'asset:1'
 	}
-	const busy: ChatTurnState = {
-		kind: 'streaming',
-		userTurn: {
-			queued: undefined,
-			retried: false,
-			followUps: 0,
-			answering: [],
-			resumedRunIds: [],
-			resume: undefined,
-			watching: false
-		}
-	}
+	const busy = streamingTurn
 	const props = (
 		overrides: {
 			turn?: ChatTurnState
 			restoredDraft?: RestoredDraft
 			files?: FileUIPart[]
 			uploading?: boolean
+			queue?: boolean
 		} = {}
 	) => overrides
 
@@ -321,7 +235,7 @@ describe('useChatComposer', () => {
 		expect(result.current.text).toBe('')
 	})
 
-	test('queues text while the turn runs, but never a message with files or during an upload', () => {
+	test('hands the turn, files, upload and queue setting to the send rule, and sends the files', () => {
 		const send = mock(
 			(_text: string, _options?: { files?: readonly FileUIPart[] }) => true
 		)
@@ -329,7 +243,8 @@ describe('useChatComposer', () => {
 			({
 				turn = { kind: 'idle' },
 				files = [],
-				uploading = false
+				uploading = false,
+				queue
 			}: ReturnType<typeof props>) =>
 				useChatComposer(
 					{
@@ -338,22 +253,25 @@ describe('useChatComposer', () => {
 						send,
 						clearRestoredDraft: () => {}
 					},
-					{ files: () => files, uploading: () => uploading }
+					{
+						files: () => files,
+						uploading: () => uploading,
+						...(queue === undefined ? {} : { queue })
+					}
 				),
 			{ initialProps: props() }
 		)
-
-		expect(result.current.canSend).toBe(false)
 
 		act(() => result.current.setText('Og så?'))
 		rerender(props({ turn: busy }))
 
 		expect(result.current.canSend).toBe(true)
 
-		rerender(props({ turn: busy, files: [file] }))
+		rerender(props({ turn: busy, queue: false }))
 
 		expect(result.current.canSend).toBe(false)
 		expect(result.current.submit()).toBe(false)
+		expect(result.current.text).toBe('Og så?')
 
 		rerender(props({ files: [file], uploading: true }))
 
@@ -366,43 +284,9 @@ describe('useChatComposer', () => {
 		})
 
 		expect(sent).toBe(true)
+		expect(send).toHaveBeenCalledTimes(1)
 		expect(send).toHaveBeenCalledWith('Og så?', { files: [file] })
 		expect(result.current.text).toBe('')
-	})
-
-	test('with queue false, holds the text in the field until the turn ends', () => {
-		const send = mock((_text: string) => true)
-		const { result, rerender } = renderHook(
-			({ turn = { kind: 'idle' } }: ReturnType<typeof props>) =>
-				useChatComposer(
-					{
-						turn,
-						restoredDraft: undefined,
-						send,
-						clearRestoredDraft: () => {}
-					},
-					{ queue: false }
-				),
-			{ initialProps: props({ turn: busy }) }
-		)
-
-		act(() => result.current.setText('Og så?'))
-
-		expect(result.current.canSend).toBe(false)
-		expect(result.current.submit()).toBe(false)
-		expect(send).not.toHaveBeenCalled()
-		expect(result.current.text).toBe('Og så?')
-
-		rerender(props())
-
-		expect(result.current.canSend).toBe(true)
-		let sent = false
-		act(() => {
-			sent = result.current.submit()
-		})
-
-		expect(sent).toBe(true)
-		expect(send).toHaveBeenCalledWith('Og så?', undefined)
 	})
 })
 

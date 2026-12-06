@@ -1,25 +1,18 @@
 import { describe, expect, test } from 'bun:test'
 
+import { streamingTurn, userTurn } from './clientFixtures.test'
 import type { PendingChange } from './pending'
 import {
 	CHAT_FOLLOW_UP_BUDGET,
 	type ChatTurnEvent,
 	type ChatTurnState,
-	type ChatUserTurn,
+	canSendMessage,
 	canTryAgain,
 	initialChatTurnState,
 	reduceChatTurn
 } from './turn'
 
-const NEW_USER_TURN: ChatUserTurn = {
-	queued: undefined,
-	retried: false,
-	followUps: 0,
-	answering: [],
-	resumedRunIds: [],
-	resume: undefined,
-	watching: false
-}
+const NEW_USER_TURN = userTurn()
 
 const WAITING_APPROVAL: PendingChange = {
 	kind: 'approval',
@@ -595,5 +588,35 @@ describe('reduceChatTurn', () => {
 				expect(state).toEqual(frozen)
 			}
 		}
+	})
+})
+
+describe('canSendMessage', () => {
+	const idle: ChatTurnState = { kind: 'idle' }
+	const file = { type: 'file', mediaType: 'image/png', url: 'asset:1' }
+
+	test.each([
+		['no text', '', idle, {}, false],
+		['only spaces', '  ', idle, {}, false],
+		['text', 'Og så?', idle, {}, true],
+		['text to queue behind a busy turn', 'Og så?', streamingTurn, {}, true],
+		[
+			'text with queue false on a busy turn',
+			'Og så?',
+			streamingTurn,
+			{ queue: false },
+			false
+		],
+		['a file without text', '', idle, { files: [file] }, true],
+		[
+			'a file on a busy turn',
+			'Og så?',
+			streamingTurn,
+			{ files: [file] },
+			false
+		],
+		['text while an upload runs', 'Og så?', idle, { uploading: true }, false]
+	] as const)('%s', (_name, text, turn, options, expected) => {
+		expect(canSendMessage(text, turn, options)).toBe(expected)
 	})
 })

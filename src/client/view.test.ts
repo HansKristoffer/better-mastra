@@ -1,25 +1,11 @@
 import { describe, expect, test } from 'bun:test'
-import {
-	APICallError,
-	createUIMessageStreamResponse,
-	type UIMessage,
-	type UIMessageChunk
-} from 'ai'
+import { APICallError, type UIMessage, type UIMessageChunk } from 'ai'
 
+import { chunkResponse, settled, userTurn } from './clientFixtures.test'
 import type { PendingChange } from './pending'
-import { type ChatSession, createChatSession } from './session'
-import type { ChatTurnFailure, ChatTurnState, ChatUserTurn } from './turn'
+import { createChatSession } from './session'
+import type { ChatTurnFailure, ChatTurnState } from './turn'
 import { readTurnView } from './view'
-
-const userTurn = (queued?: string): ChatUserTurn => ({
-	queued,
-	retried: false,
-	followUps: 0,
-	answering: [],
-	resumedRunIds: [],
-	resume: undefined,
-	watching: false
-})
 
 const user: UIMessage = {
 	id: 'u1',
@@ -284,14 +270,7 @@ describe('readTurnView', () => {
 					bodies.push(String(init?.body))
 					const chunks = replies.shift() ?? []
 
-					return createUIMessageStreamResponse({
-						stream: new ReadableStream({
-							start(controller) {
-								for (const chunk of chunks) controller.enqueue(chunk)
-								controller.close()
-							}
-						})
-					})
+					return chunkResponse(chunks)
 				}
 			}
 		})
@@ -300,40 +279,20 @@ describe('readTurnView', () => {
 				.pendingApproval?.approvalId
 
 		session.send('Slet begge')
-		await settled(session, 'waiting')
+		await settled(session, ['waiting'])
 		expect(shown()).toBe('run-1::call-1')
 
 		session.answerApproval({ approvalId: 'run-1::call-1', approved: true })
-		await tick()
+		await new Promise((resolve) => setTimeout(resolve, 1))
 
 		// The turn waits for both until the step's answers go out.
 		expect(bodies).toHaveLength(1)
 		expect(shown()).toBe('run-1::call-2')
 
 		session.answerApproval({ approvalId: 'run-1::call-2', approved: false })
-		await settled(session, 'idle')
+		await settled(session, ['idle'])
 
 		expect(bodies).toHaveLength(2)
 		expect(shown()).toBeUndefined()
 	})
 })
-
-const tick = () => new Promise((resolve) => setTimeout(resolve, 1))
-
-async function settled(session: ChatSession, kind: string) {
-	for (let attempt = 0; attempt < 200; attempt += 1) {
-		await tick()
-
-		const { status } = session.chat.getSnapshot()
-
-		if (
-			session.getSnapshot().turn.kind === kind &&
-			status !== 'submitted' &&
-			status !== 'streaming'
-		) {
-			return
-		}
-	}
-
-	throw new Error(`Turn did not reach ${kind}`)
-}
