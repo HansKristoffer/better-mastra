@@ -79,8 +79,7 @@ function admissionScriptOf(client: object, send: RedisSend) {
  *
  * Pass either `runScript`, a Redis client with a raw `send` (Bun's
  * `RedisClient`, hanzio's `createManagedRedis`), which runs the script by
- * its SHA, or a Redis adapter with `eval` (`bunRedis`, `ioRedis`,
- * `upstashRedis`).
+ * its SHA, or a Redis adapter with `eval` (`bunRedis`, `upstashRedis`).
  */
 export async function admitUserRequest(
 	input: (
