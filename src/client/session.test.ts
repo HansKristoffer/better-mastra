@@ -14,6 +14,7 @@ import {
 	toolCallReply
 } from '../turn/turnFixtures.test'
 import { defineClientAction } from './actions'
+import { chunkResponse, settled, textAnswer } from './clientFixtures.test'
 import { createChatFetch } from './fetch'
 import { STRANDED_TOOL_ERROR } from './messages'
 import {
@@ -57,18 +58,7 @@ function fakeServer(replies: Reply[]) {
 }
 
 function stream(chunks: readonly UIMessageChunk[]): Reply {
-	return () =>
-		createUIMessageStreamResponse({
-			stream: new ReadableStream({
-				start(controller) {
-					for (const chunk of chunks) {
-						controller.enqueue(chunk)
-					}
-
-					controller.close()
-				}
-			})
-		})
+	return () => chunkResponse(chunks)
 }
 
 /** A stream that sends its chunks and stays open: `send` adds more, `end` closes it. */
@@ -114,16 +104,6 @@ function droppedStream(chunks: readonly UIMessageChunk[]): Reply {
 	}
 }
 
-function answer(text: string, messageId = 'answer-1'): UIMessageChunk[] {
-	return [
-		{ type: 'start', messageId },
-		{ type: 'text-start', id: 't1' },
-		{ type: 'text-delta', id: 't1', delta: text },
-		{ type: 'text-end', id: 't1' },
-		{ type: 'finish' }
-	]
-}
-
 function json(status: number, body: unknown): Reply {
 	return () => Response.json(body, { status })
 }
@@ -140,25 +120,6 @@ function session(
 		},
 		...options
 	})
-}
-
-async function settled(
-	chat: ChatSession,
-	kinds: readonly string[] = ['idle', 'failed', 'waiting']
-) {
-	for (let tick = 0; tick < 200; tick += 1) {
-		await new Promise((resolve) => setTimeout(resolve, 1))
-
-		if (
-			kinds.includes(chat.getSnapshot().turn.kind) &&
-			chat.chat.status !== 'submitted' &&
-			chat.chat.status !== 'streaming'
-		) {
-			return
-		}
-	}
-
-	throw new Error(`Turn did not settle: ${chat.getSnapshot().turn.kind}`)
 }
 
 async function waitFor(condition: () => boolean) {
@@ -185,7 +146,7 @@ function texts(messages: readonly UIMessage[]) {
 
 describe('createChatSession', () => {
 	test('sends only the new user message with the thread id and ends the turn answered', async () => {
-		const server = fakeServer([stream(answer('Hej!'))])
+		const server = fakeServer([stream(textAnswer('Hej!'))])
 		const chat = session(server)
 
 		expect(chat.send('Hej')).toBe(true)
@@ -202,7 +163,7 @@ describe('createChatSession', () => {
 	})
 
 	test('shapes the body with prepareBody', async () => {
-		const server = fakeServer([stream(answer('Ok'))])
+		const server = fakeServer([stream(textAnswer('Ok'))])
 		const chat = session(server, {
 			prepareBody: ({ messages }) => ({ messages, locale: 'da' })
 		})
@@ -218,7 +179,7 @@ describe('createChatSession', () => {
 
 	test("adds the app's fields to the default body, and reports the saved answer once", async () => {
 		const server = fakeServer([
-			stream(answer('Ok')),
+			stream(textAnswer('Ok')),
 			json(429, { error: 'usage_limited' })
 		])
 		const saved: (string | undefined)[] = []
@@ -285,7 +246,7 @@ describe('createChatSession', () => {
 				{ type: 'finish-step' },
 				{ type: 'finish' }
 			]),
-			stream(answer('Der er du.', 'answer-1'))
+			stream(textAnswer('Der er du.', 'answer-1'))
 		])
 		const chat = session(server, { clientActions: [openScreen] })
 
@@ -342,7 +303,7 @@ describe('createChatSession', () => {
 				{ type: 'finish-step' },
 				{ type: 'finish' }
 			]),
-			stream(answer('Ok', 'answer-1'))
+			stream(textAnswer('Ok', 'answer-1'))
 		])
 		const chat = session(server, { clientActions: [action] })
 
@@ -364,8 +325,8 @@ describe('createChatSession', () => {
 
 	test('queues a message typed mid-answer and sends it when the answer ends', async () => {
 		const server = fakeServer([
-			stream(answer('Første')),
-			stream(answer('Anden', 'answer-2'))
+			stream(textAnswer('Første')),
+			stream(textAnswer('Anden', 'answer-2'))
 		])
 		const chat = session(server)
 
@@ -382,7 +343,7 @@ describe('createChatSession', () => {
 		const reports: unknown[] = []
 		const server = fakeServer([
 			json(409, { error: 'turn_in_progress' }),
-			stream(answer('Nu'))
+			stream(textAnswer('Nu'))
 		])
 		const chat = session(server, {
 			onFailure: (report) => reports.push(report)
@@ -425,7 +386,7 @@ describe('createChatSession', () => {
 				{ type: 'finish-step' },
 				{ type: 'finish', finishReason: 'length' }
 			]),
-			stream(answer('Sendt som #31', 'answer-2'))
+			stream(textAnswer('Sendt som #31', 'answer-2'))
 		])
 		const chat = session(server, {
 			onFailure: (report) => reports.push(report),
@@ -497,7 +458,7 @@ describe('createChatSession', () => {
 	})
 
 	test('with resume, reattaches a dropped stream once and shows the replayed answer once', async () => {
-		const chunks = answer('Hele svaret')
+		const chunks = textAnswer('Hele svaret')
 		const server = fakeServer([
 			droppedStream(chunks.slice(0, 3)),
 			stream(chunks)
@@ -550,7 +511,7 @@ describe('createChatSession', () => {
 	test('with resume, reattaches to a running answer on request and stays quiet when none runs', async () => {
 		const server = fakeServer([
 			() => new Response(null, { status: 204 }),
-			stream(answer('Fra serveren'))
+			stream(textAnswer('Fra serveren'))
 		])
 		const signals: (() => void)[] = []
 		const chat = session(server, {
@@ -585,7 +546,7 @@ describe('createChatSession', () => {
 			role: 'user',
 			parts: [{ type: 'text', text: 'Og i går?' }]
 		}
-		const [start, ...rest] = answer('I går: 3', 'answer-2')
+		const [start, ...rest] = textAnswer('I går: 3', 'answer-2')
 		const server = fakeServer([
 			stream([
 				start!,
@@ -618,8 +579,8 @@ describe('createChatSession', () => {
 
 	test('regenerate writes the newest answer again from the user message, once nothing runs', async () => {
 		const server = fakeServer([
-			stream(answer('Hej!')),
-			stream(answer('Hej igen!', 'answer-2'))
+			stream(textAnswer('Hej!')),
+			stream(textAnswer('Hej igen!', 'answer-2'))
 		])
 		const chat = session(server)
 
@@ -799,7 +760,7 @@ describe('createChatSession', () => {
 	test('keeps the latest reply suggestions until the user writes', async () => {
 		const server = fakeServer([
 			stream([
-				...answer('Svar').slice(0, -1),
+				...textAnswer('Svar').slice(0, -1),
 				{
 					type: 'data-reply-suggestions',
 					data: { suggestions: ['Ja', ' ja ', 'Nej'] },
@@ -807,7 +768,7 @@ describe('createChatSession', () => {
 				},
 				{ type: 'finish' }
 			]),
-			stream(answer('Ok', 'answer-2'))
+			stream(textAnswer('Ok', 'answer-2'))
 		])
 		const chat = session(server)
 
@@ -825,11 +786,11 @@ describe('createChatSession', () => {
 	test('marks the answer complete when the server says so, until the next request', async () => {
 		const server = fakeServer([
 			stream([
-				...answer('Svar').slice(0, -1),
+				...textAnswer('Svar').slice(0, -1),
 				{ type: 'data-answer-complete', data: {}, transient: true },
 				{ type: 'finish' }
 			]),
-			stream(answer('Ok', 'answer-2'))
+			stream(textAnswer('Ok', 'answer-2'))
 		])
 		const chat = session(server)
 
@@ -846,7 +807,7 @@ describe('createChatSession', () => {
 
 	test('ends the turn at the answer and still takes the replies that follow its finish', async () => {
 		const first = heldStream([
-			...answer('Svar'),
+			...textAnswer('Svar'),
 			{ type: 'data-answer-complete', data: {}, transient: true }
 		])
 		const server = fakeServer([first.reply])
@@ -909,12 +870,12 @@ describe('createChatSession', () => {
 
 	test('sends a new message while the replies still stream, and drops those replies', async () => {
 		const first = heldStream([
-			...answer('Første'),
+			...textAnswer('Første'),
 			{ type: 'data-answer-complete', data: {}, transient: true }
 		])
 		const server = fakeServer([
 			first.reply,
-			stream(answer('Anden', 'answer-2'))
+			stream(textAnswer('Anden', 'answer-2'))
 		])
 		const chat = session(server)
 
@@ -941,7 +902,7 @@ describe('createChatSession', () => {
 		])
 		const server = fakeServer([
 			first.reply,
-			stream(answer('Anden', 'answer-2'))
+			stream(textAnswer('Anden', 'answer-2'))
 		])
 		const chat = session(server)
 

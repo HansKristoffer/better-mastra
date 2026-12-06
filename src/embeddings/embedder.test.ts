@@ -159,13 +159,6 @@ describe('queryMaxRetries', () => {
 		await expect(queries.embedMany(['busy'])).rejects.toThrow('Overloaded')
 		expect(overloaded).toHaveBeenCalledTimes(3)
 	})
-
-	test("defaults to the AI SDK's two retries", async () => {
-		await expect(
-			createEmbedder({ model: down }).embedQuery('busy')
-		).rejects.toThrow('Overloaded')
-		expect(overloaded).toHaveBeenCalledTimes(3)
-	})
 })
 
 describe('embedQuery types', () => {

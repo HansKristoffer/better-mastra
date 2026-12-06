@@ -1,8 +1,9 @@
-import { afterEach, beforeEach, expect, jest, spyOn, test } from 'bun:test'
+import { afterEach, beforeEach, expect, jest, test } from 'bun:test'
 import { z } from 'zod'
 import { extractOpenRouterCostUsd } from '../models/openrouter'
 import { withModelBatching } from '../models/openrouter-batch'
 import { createLlmRegistry } from '../models/registry'
+import { stubFetch } from '../models/stub-fetch.test'
 import { createModelBudget } from './budget'
 import { withUsage } from './generate'
 
@@ -61,68 +62,62 @@ function fakeOpenRouter(
 	const direct: string[] = []
 	const deleted: string[] = []
 
-	spyOn(globalThis, 'fetch').mockImplementation(
-		Object.assign(
-			async (url: Parameters<typeof fetch>[0], init?: RequestInit) => {
-				const href = String(url)
-				const method = init?.method ?? 'GET'
+	stubFetch(async (href, init) => {
+		const method = init?.method ?? 'GET'
 
-				if (href.endsWith('/chat/completions')) {
-					const request = JSON.parse(String(init?.body))
-					direct.push(request.messages.at(-1).content)
-					return Response.json(completion(request))
-				}
-				if (href === BATCHES_URL && method === 'POST') {
-					const body = JSON.parse(String(init?.body))
-					batches.push({ keys: Object.keys(body), body })
-					if (options.createStatus)
-						return new Response('refused', { status: options.createStatus })
-					return Response.json({
-						id: `batch-${batches.length}`,
-						status: 'validating'
-					})
-				}
+		if (href.endsWith('/chat/completions')) {
+			const request = JSON.parse(String(init?.body))
+			direct.push(request.messages.at(-1).content)
+			return Response.json(completion(request))
+		}
+		if (href === BATCHES_URL && method === 'POST') {
+			const body = JSON.parse(String(init?.body))
+			batches.push({ keys: Object.keys(body), body })
+			if (options.createStatus)
+				return new Response('refused', { status: options.createStatus })
+			return Response.json({
+				id: `batch-${batches.length}`,
+				status: 'validating'
+			})
+		}
 
-				const id = href.slice(BATCHES_URL.length + 1)
-				if (method === 'DELETE') {
-					deleted.push(id)
-					return Response.json({ deletion: { openrouter: 'deleted' } })
-				}
-				const { requests } = batches[Number(id.replace('batch-', '')) - 1]!.body
-				return Response.json({
-					id,
-					status: 'completed',
-					usage: {
-						cost: 0.002 * requests.length,
-						total_tokens: 10 * requests.length
-					},
-					results: requests.map((row) =>
-						options.refuseSchema
-							? {
-									custom_id: row.custom_id,
-									response: null,
-									error: {
-										type: 'invalid_request_error',
-										message:
-											'Invalid response_json_schema: value at properties.businessContext.anyOf.1.maxLength must be a number'
-									}
-								}
-							: options.failingRows?.includes(row.body.messages.at(-1)!.content)
-								? {
-										custom_id: row.custom_id,
-										response: null,
-										error: { message: 'x' }
-									}
-								: {
-										custom_id: row.custom_id,
-										response: { status_code: 200, body: completion(row.body) }
-									}
-					)
-				})
+		const id = href.slice(BATCHES_URL.length + 1)
+		if (method === 'DELETE') {
+			deleted.push(id)
+			return Response.json({ deletion: { openrouter: 'deleted' } })
+		}
+		const { requests } = batches[Number(id.replace('batch-', '')) - 1]!.body
+		return Response.json({
+			id,
+			status: 'completed',
+			usage: {
+				cost: 0.002 * requests.length,
+				total_tokens: 10 * requests.length
 			},
-			{ preconnect: fetch.preconnect }
-		)
-	)
+			results: requests.map((row) =>
+				options.refuseSchema
+					? {
+							custom_id: row.custom_id,
+							response: null,
+							error: {
+								type: 'invalid_request_error',
+								message:
+									'Invalid response_json_schema: value at properties.businessContext.anyOf.1.maxLength must be a number'
+							}
+						}
+					: options.failingRows?.includes(row.body.messages.at(-1)!.content)
+						? {
+								custom_id: row.custom_id,
+								response: null,
+								error: { message: 'x' }
+							}
+						: {
+								custom_id: row.custom_id,
+								response: { status_code: 200, body: completion(row.body) }
+							}
+			)
+		})
+	})
 	return { batches, direct, deleted }
 }
 

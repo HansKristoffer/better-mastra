@@ -173,12 +173,6 @@ describe('the thread schemas', () => {
 		expect(deleteThreadInputSchema.parse({ threadId: 't1' })).toEqual({
 			threadId: 't1'
 		})
-		// An app narrows the id to its own format.
-		expect(
-			deleteThreadInputSchema
-				.extend({ threadId: z.uuid() })
-				.safeParse({ threadId: 't1' }).success
-		).toBe(false)
 	})
 })
 

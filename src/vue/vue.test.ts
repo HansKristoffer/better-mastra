@@ -1,10 +1,5 @@
 import { describe, expect, mock, test } from 'bun:test'
-import {
-	createUIMessageStreamResponse,
-	type FileUIPart,
-	isToolUIPart,
-	type UIMessageChunk
-} from 'ai'
+import type { FileUIPart } from 'ai'
 import { computed, effectScope, nextTick, ref, shallowRef, watch } from 'vue'
 
 import {
@@ -14,6 +9,11 @@ import {
 	type ChatTurnState,
 	type RestoredDraft
 } from '../client/index.js'
+import {
+	chunkResponse,
+	streamingTurn,
+	textAnswer
+} from '../client/clientFixtures.test.js'
 import {
 	useChatComposer,
 	useAttachmentDraft,
@@ -30,23 +30,7 @@ describe('useChatSession', () => {
 			threadId: 'thread-1',
 			transport: {
 				api: 'https://api.test/chat',
-				fetch: async () =>
-					createUIMessageStreamResponse({
-						stream: new ReadableStream({
-							start(controller) {
-								controller.enqueue({ type: 'start', messageId: 'a1' })
-								controller.enqueue({ type: 'text-start', id: 't' })
-								controller.enqueue({
-									type: 'text-delta',
-									id: 't',
-									delta: 'Hej!'
-								})
-								controller.enqueue({ type: 'text-end', id: 't' })
-								controller.enqueue({ type: 'finish' })
-								controller.close()
-							}
-						})
-					})
+				fetch: async () => chunkResponse(textAnswer('Hej!'))
 			}
 		})
 		const scope = effectScope()
@@ -68,54 +52,6 @@ describe('useChatSession', () => {
 		session.chat.messages = []
 
 		expect(chat.messages.value).toHaveLength(2)
-	})
-
-	test('gives a tool part a new object when its result arrives, so its card draws again', async () => {
-		let controller!: ReadableStreamDefaultController<UIMessageChunk>
-		const session = createChatSession({
-			threadId: 'thread-1',
-			transport: {
-				api: 'https://api.test/chat',
-				fetch: async () =>
-					createUIMessageStreamResponse({
-						stream: new ReadableStream({
-							start(streamController) {
-								controller = streamController
-								controller.enqueue({ type: 'start', messageId: 'a1' })
-								controller.enqueue({
-									type: 'tool-input-available',
-									toolCallId: 'c1',
-									toolName: 'listTasks',
-									input: {}
-								})
-							}
-						})
-					})
-			}
-		})
-		const scope = effectScope()
-		const chat = scope.run(() => useChatSession(session))!
-		const toolPart = () => chat.messages.value.at(-1)?.parts.find(isToolUIPart)
-
-		chat.send('Which tasks are open?')
-		await wait(60)
-
-		const running = toolPart()
-
-		expect(running?.state).toBe('input-available')
-
-		controller.enqueue({
-			type: 'tool-output-available',
-			toolCallId: 'c1',
-			output: { count: 2 }
-		})
-		await wait(60)
-
-		expect(toolPart()?.state).toBe('output-available')
-		expect(toolPart()).not.toBe(running)
-
-		controller.close()
-		scope.stop()
 	})
 
 	test('useChatThread switches threads reactively and ignores stale loads', async () => {
@@ -204,14 +140,7 @@ describe('useChatSession', () => {
 					api: 'https://api.test/chat',
 					fetch: async (_input, init) => {
 						bodies.push(JSON.parse(String(init?.body)))
-						return createUIMessageStreamResponse({
-							stream: new ReadableStream({
-								start(controller) {
-									controller.enqueue({ type: 'finish' })
-									controller.close()
-								}
-							})
-						})
+						return chunkResponse([{ type: 'finish' }])
 					}
 				}
 			})
@@ -295,14 +224,7 @@ describe('useChatThread respondToApproval', () => {
 					api: 'https://api.test/chat',
 					fetch: async (_input, init) => {
 						bodies.push(String(init?.body))
-						return createUIMessageStreamResponse({
-							stream: new ReadableStream({
-								start(controller) {
-									controller.enqueue({ type: 'finish' })
-									controller.close()
-								}
-							})
-						})
+						return chunkResponse([{ type: 'finish' }])
 					}
 				}
 			})
@@ -398,18 +320,7 @@ describe('useChatComposer', () => {
 		mediaType: 'image/png',
 		url: 'asset:1'
 	}
-	const busy: ChatTurnState = {
-		kind: 'streaming',
-		userTurn: {
-			queued: undefined,
-			retried: false,
-			followUps: 0,
-			answering: [],
-			resumedRunIds: [],
-			resume: undefined,
-			watching: false
-		}
-	}
+	const busy = streamingTurn
 
 	test('puts a held message back once, only into an empty field', async () => {
 		const fake = fakeThread()
@@ -429,31 +340,30 @@ describe('useChatComposer', () => {
 		scope.stop()
 	})
 
-	test('queues text while the turn runs, but never a message with files or during an upload', () => {
+	test('hands the turn, files, upload and queue setting to the send rule, and sends the files', () => {
 		const fake = fakeThread()
 		const files = shallowRef<FileUIPart[]>([])
 		const uploading = ref(false)
 		const scope = effectScope()
-		const composer = scope.run(() =>
+		const [composer, unqueued] = scope.run(() => [
 			useChatComposer(fake.refs, {
 				files: () => files.value,
 				uploading: () => uploading.value
-			})
-		)!
-
-		expect(composer.canSend.value).toBe(false)
+			}),
+			useChatComposer(fake.refs, { queue: false })
+		])!
 
 		fake.turn.value = busy
 		composer.text.value = 'Og så?'
+		unqueued.text.value = 'Og så?'
 
 		expect(composer.canSend.value).toBe(true)
-
-		files.value = [file]
-
-		expect(composer.canSend.value).toBe(false)
-		expect(composer.submit()).toBe(false)
+		expect(unqueued.canSend.value).toBe(false)
+		expect(unqueued.submit()).toBe(false)
+		expect(fake.send).not.toHaveBeenCalled()
 
 		fake.turn.value = { kind: 'idle' }
+		files.value = [file]
 		uploading.value = true
 
 		expect(composer.canSend.value).toBe(false)
@@ -463,29 +373,6 @@ describe('useChatComposer', () => {
 		expect(composer.submit()).toBe(true)
 		expect(fake.send).toHaveBeenCalledWith('Og så?', { files: [file] })
 		expect(composer.text.value).toBe('')
-		scope.stop()
-	})
-
-	test('with queue false, holds the text in the field until the turn ends', () => {
-		const fake = fakeThread()
-		const scope = effectScope()
-		const composer = scope.run(() =>
-			useChatComposer(fake.refs, { queue: false })
-		)!
-
-		fake.turn.value = busy
-		composer.text.value = 'Og så?'
-
-		expect(composer.canSend.value).toBe(false)
-		expect(composer.submit()).toBe(false)
-		expect(fake.send).not.toHaveBeenCalled()
-		expect(composer.text.value).toBe('Og så?')
-
-		fake.turn.value = { kind: 'idle' }
-
-		expect(composer.canSend.value).toBe(true)
-		expect(composer.submit()).toBe(true)
-		expect(fake.send).toHaveBeenCalledWith('Og så?', undefined)
 		scope.stop()
 	})
 

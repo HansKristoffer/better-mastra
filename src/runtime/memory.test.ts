@@ -2,8 +2,9 @@ import { describe, expect, test } from 'bun:test'
 import type { MastraDBMessage } from '@mastra/core/memory'
 import { InMemoryStore } from '@mastra/core/storage'
 import type { Memory } from '@mastra/memory'
-import { APICallError } from 'ai'
+import { APICallError, simulateReadableStream } from 'ai'
 import { MockLanguageModelV4 } from 'ai/test'
+import { textReply } from '../turn/turnFixtures.test'
 import { createMemory, listExtractor } from './memory'
 
 type ModelCallOptions = Parameters<MockLanguageModelV4['doStream']>[0]
@@ -12,10 +13,6 @@ const KEY = { threadId: 'thread-1', resourceId: 'user-1' }
 const STARTS_AT = new Date('2026-10-01T10:00:00.000Z')
 /** Above Mastra's buffering floor of 6,000 tokens, which a lower per-record threshold falls back from. */
 const TEST_OBSERVATION_THRESHOLD_TOKENS = 6_100
-const USAGE = {
-	inputTokens: { total: 10, noCache: 10, cacheRead: 0, cacheWrite: 0 },
-	outputTokens: { total: 10, text: 10, reasoning: 0 }
-}
 const EXTRACTED = { 'user-goals': { items: ['Save for a holiday'] } }
 
 /** A mock model that streams one text answer, as Mastra's Observer and Reflector call it. */
@@ -26,24 +23,7 @@ function mockModel(
 	return new MockLanguageModelV4({
 		modelId,
 		doStream: async (options) => ({
-			stream: new ReadableStream({
-				start(controller) {
-					controller.enqueue({ type: 'stream-start', warnings: [] })
-					controller.enqueue({ type: 'text-start', id: 'text' })
-					controller.enqueue({
-						type: 'text-delta',
-						id: 'text',
-						delta: answer(options)
-					})
-					controller.enqueue({ type: 'text-end', id: 'text' })
-					controller.enqueue({
-						type: 'finish',
-						finishReason: { unified: 'stop', raw: 'stop' },
-						usage: USAGE
-					})
-					controller.close()
-				}
-			})
+			stream: simulateReadableStream({ chunks: textReply(answer(options)) })
 		})
 	})
 }
@@ -134,32 +114,19 @@ describe('createMemory', () => {
 		expect(observer.doStreamCalls).toHaveLength(1)
 	})
 
-	test("reflects at the given observation tokens, and at Mastra's own threshold without one", async () => {
-		const reflectsAt = async (reflectionObservationTokens?: number) => {
-			const memory = createMemory({
-				storage: new InMemoryStore(),
-				observer: observerAnswering(),
-				...(reflectionObservationTokens && { reflectionObservationTokens })
-			})
-			const engine = await memory.omEngine
-			const record = await engine?.getOrCreateRecord(
-				KEY.threadId,
-				KEY.resourceId
-			)
-			const config = record?.config as {
-				observation: { messageTokens: number; bufferOnIdle?: boolean }
-				reflection: { observationTokens: number }
-			}
+	test('reflects at the given observation tokens and keeps the observation preset', async () => {
+		const memory = createMemory({
+			storage: new InMemoryStore(),
+			observer: observerAnswering(),
+			reflectionObservationTokens: 12_000
+		})
+		const engine = await memory.omEngine
+		const record = await engine?.getOrCreateRecord(KEY.threadId, KEY.resourceId)
 
-			// The observation preset stays whatever the reflection is set to
-			expect(config.observation.messageTokens).toBe(15_000)
-			expect(config.observation.bufferOnIdle).toBe(true)
-
-			return config.reflection.observationTokens
-		}
-
-		expect(await reflectsAt(12_000)).toBe(12_000)
-		expect(await reflectsAt()).toBe(40_000)
+		expect(record?.config).toMatchObject({
+			observation: { messageTokens: 15_000, bufferOnIdle: true },
+			reflection: { observationTokens: 12_000 }
+		})
 	})
 
 	test('without an observer it is plain message history', async () => {

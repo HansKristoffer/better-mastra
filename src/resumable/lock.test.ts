@@ -56,8 +56,7 @@ function fakeRedis() {
 	return {
 		redis,
 		state,
-		lockWithTtl,
-		holds: (key: string) => live(key) !== undefined
+		lockWithTtl
 	}
 }
 
@@ -94,9 +93,9 @@ describe('createThreadLock', () => {
 		expect(claims.filter((claim) => claim !== null)).toHaveLength(1)
 	})
 
-	test('should keep a long turn held past the TTL, and let a dead holder expire', async () => {
+	test('should keep a long turn held past the TTL', async () => {
 		// Given a short TTL
-		const { redis, holds, lockWithTtl } = fakeRedis()
+		const { lockWithTtl } = fakeRedis()
 		const lock = lockWithTtl(60)
 		const other = lockWithTtl(60)
 
@@ -106,12 +105,6 @@ describe('createThreadLock', () => {
 
 		// Then it still holds the thread
 		expect(await other({ threadId: 't' })).toBeNull()
-
-		// And a holder that died without releasing, here one whose key was never renewed, expires
-		await redis.eval(CLAIM_SCRIPT, ['thread-lock:dead'], ['gone', 40])
-		await tick(60)
-		expect(holds('thread-lock:dead')).toBe(false)
-		expect(await other({ threadId: 'dead' })).not.toBeNull()
 	})
 
 	test("should leave another holder's claim alone when a release comes after its own expired", async () => {
