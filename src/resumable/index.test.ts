@@ -1,9 +1,9 @@
-import { afterEach, expect, test } from 'bun:test'
+import { afterEach, expect, jest, test } from 'bun:test'
 import { Redis } from '@upstash/redis'
 import type { UIMessageChunk } from 'ai'
 import {
-	createChatCoordinator,
 	createResumableStreams,
+	type ResumableLocator,
 	type ResumableRedis,
 	type ResumableStreams,
 	type StreamEntry,
@@ -11,7 +11,10 @@ import {
 	upstashRedis
 } from './index'
 
-/** Shared in-memory Redis; each `client()` is one replica's connection with its own op counter. */
+/**
+ * Shared in-memory Redis; each `client()` is one replica's connection with its
+ * own op counter, and a locator in a key of its own (`resumable:loc:<thread>`).
+ */
 class FakeRedis {
 	values = new Map<string, { value: string; expiresAt: number }>()
 	streams = new Map<string, StreamEntry[]>()
@@ -35,20 +38,27 @@ class FakeRedis {
 		}
 		const after = (key: string, id: string) =>
 			(this.streams.get(key) ?? []).filter((e) => Number(e.id) > Number(id))
-		const redis: ResumableRedis = {
-			set: (key, value, ttlMs) =>
+		const locatorKey = (threadKey: string) => `resumable:loc:${threadKey}`
+		const locator: ResumableLocator = {
+			read: (threadKey) => op(() => live(locatorKey(threadKey))?.value ?? null),
+			write: (threadKey, value, ttlMs) =>
 				op(() => {
-					const replaced = live(key)?.value ?? null
-					this.values.set(key, { value, expiresAt: Date.now() + ttlMs })
+					const replaced = live(locatorKey(threadKey))?.value ?? null
+					this.values.set(locatorKey(threadKey), {
+						value,
+						expiresAt: Date.now() + ttlMs
+					})
 					return replaced
 				}),
-			get: (key) => op(() => live(key)?.value ?? null),
-			del: (key) => op(() => void this.values.delete(key)),
-			pexpire: (key, ttlMs) =>
+			expire: (threadKey, ttlMs) =>
 				op(() => {
-					const entry = live(key)
+					const entry = live(locatorKey(threadKey))
 					if (entry) entry.expiresAt = Date.now() + ttlMs
-				}),
+				})
+		}
+		const redis: ResumableRedis = {
+			get: (key) => op(() => live(key)?.value ?? null),
+			eval: () => op(() => Promise.reject(new Error('no scripts here'))),
 			expire: (_key, _seconds) => op(() => undefined),
 			publish: (channel, message) =>
 				op(() => {
@@ -103,7 +113,7 @@ class FakeRedis {
 					}
 				})
 		}
-		return { redis, view }
+		return { redis, locator, view }
 	}
 }
 
@@ -146,26 +156,39 @@ const textOf = (chunks: UIMessageChunk[]) =>
 	chunks.map((c) => (c.type === 'text-delta' ? c.delta : '')).join('')
 const tick = (ms = 0) => new Promise((resolve) => setTimeout(resolve, ms))
 
+/** Moves fake timers on in small steps, letting the promises each step settles run. */
+async function advance(ms: number, step = 10) {
+	for (let passed = 0; passed < ms; passed += step) {
+		jest.advanceTimersByTime(step)
+		for (let i = 0; i < 20; i++) await Promise.resolve()
+	}
+}
+
 const open: ResumableStreams[] = []
 function setup(
-	options: Partial<Parameters<typeof createResumableStreams>[0]> = {}
+	options: {
+		locator?: ResumableLocator
+		locatorTtlMs?: number
+		drainTimeoutMs?: number
+	} = {}
 ) {
 	const fake = new FakeRedis()
-	const replica = (replicaId: string) => {
-		const { redis, view } = fake.client()
+	const replica = () => {
+		const { redis, locator, view } = fake.client()
 		const streams = createResumableStreams({
 			redis,
-			replicaId,
+			locator,
 			logger: { warn() {} },
 			...options
 		})
 		open.push(streams)
 		return { streams, view }
 	}
-	return { fake, a: replica('a'), b: replica('b') }
+	return { fake, a: replica(), b: replica() }
 }
 
 afterEach(async () => {
+	jest.useRealTimers()
 	await Promise.all(open.splice(0).map((s) => s.close()))
 })
 
@@ -273,7 +296,8 @@ test('a replay prefix follows the start for every reconnecting reader, never for
 })
 
 test('reconnect after finish replays within grace, 204 after', async () => {
-	const { a, b } = setup({ graceMs: 60 })
+	jest.useFakeTimers()
+	const { a, b } = setup()
 	const turn = source()
 	await collect(
 		await a.streams.start({ threadKey: 't', ...turn }).then((s) => {
@@ -285,7 +309,7 @@ test('reconnect after finish replays within grace, 204 after', async () => {
 	)
 	expect(textOf(await collect(await a.streams.reconnect('t')))).toBe('done')
 	expect(textOf(await collect(await b.streams.reconnect('t')))).toBe('done')
-	await tick(80)
+	jest.advanceTimersByTime(30_001)
 	expect(await a.streams.reconnect('t')).toBeNull()
 	expect(await b.streams.reconnect('t')).toBeNull()
 })
@@ -319,19 +343,18 @@ test('client disconnect does not abort the turn', async () => {
 })
 
 test('owner crash ends the cross-replica reader with an error chunk', async () => {
-	const { a, b } = setup({
-		locatorTtlMs: 60,
-		idleTimeoutMs: 40,
-		drainTimeoutMs: 10
-	})
+	jest.useFakeTimers()
+	const { a, b } = setup({ locatorTtlMs: 60, drainTimeoutMs: 10 })
 	const turn = source()
 	await a.streams.start({ threadKey: 't', ...turn })
 	turn.begin()
 	turn.text('partial')
-	await tick()
+	await advance(10)
 	const resumed = await b.streams.reconnect('t')
 	a.view.down = true // owner stops renewing its locator and writing chunks
-	const chunks = await collect(resumed)
+	const reading = collect(resumed)
+	await advance(10_100) // the reader's idle check finds the locator expired
+	const chunks = await reading
 	expect(textOf(chunks)).toBe('partial')
 	expect(chunks.at(-1)).toEqual({
 		type: 'error',
@@ -340,7 +363,7 @@ test('owner crash ends the cross-replica reader with an error chunk', async () =
 })
 
 test('Redis down: the turn and same-replica reconnect still work, cross-replica returns null', async () => {
-	const { a, b } = setup({ idleTimeoutMs: 20 })
+	const { a, b } = setup()
 	a.view.down = true
 	b.view.down = true
 	const turn = source()
@@ -356,16 +379,17 @@ test('Redis down: the turn and same-replica reconnect still work, cross-replica 
 })
 
 test('buffer cap: turn keeps streaming but is no longer resumable', async () => {
-	const { a, b } = setup({ maxBufferBytes: 100, idleTimeoutMs: 20 })
+	const { a, b } = setup()
 	const turn = source()
 	const response = await a.streams.start({ threadKey: 't', ...turn })
 	turn.begin()
-	for (let i = 0; i < 50; i++) turn.text('xxxx')
+	const past2Mb = 'x'.repeat(2_000_000)
+	turn.text(past2Mb)
 	await tick()
 	expect(await a.streams.reconnect('t')).toBeNull()
 	expect(await b.streams.reconnect('t')).toBeNull()
 	turn.end()
-	expect(textOf(await collect(response))).toBe('x'.repeat(200))
+	expect(textOf(await collect(response))).toBe(past2Mb)
 })
 
 test('close() waits for active turns', async () => {
@@ -437,7 +461,7 @@ test('repeated cross-replica reconnects share one spill stream', async () => {
 })
 
 test('a silent owner answers a cross-replica reconnect with null quickly', async () => {
-	const { fake, b } = setup({ idleTimeoutMs: 10_000 })
+	const { fake, b } = setup()
 	// The owner crashed; its locator has not expired yet.
 	fake.values.set('resumable:loc:t', {
 		value: JSON.stringify({ streamId: 's', owner: 'gone' }),
@@ -450,9 +474,10 @@ test('a silent owner answers a cross-replica reconnect with null quickly', async
 
 test('no locator until the owner listens on its control channel', async () => {
 	const fake = new FakeRedis()
-	const { redis } = fake.client()
+	const { redis, locator } = fake.client()
 	let failSubscribe = true
 	const a = createResumableStreams({
+		locator,
 		redis: {
 			...redis,
 			subscribe: (channel, onMessage) =>
@@ -513,7 +538,6 @@ test("a superseded turn's end leaves the locator of the turn that replaced it al
 	// Given a locator kept in the app's thread lock, so its lifetime is the lock's
 	const expired: number[] = []
 	const { a } = setup({
-		graceMs: 30_000,
 		locatorTtlMs: 90_000,
 		locator: {
 			read: async () => null,
@@ -608,8 +632,9 @@ test('a stop that reaches a finished turn leaves its signal alone', async () => 
 	expect(turn.abort.signal.aborted).toBe(false)
 })
 
-test('a stopped turn whose stream ignores the abort ends after stopTimeoutMs', async () => {
-	const { a } = setup({ stopTimeoutMs: 20 })
+test('a stopped turn whose stream ignores the abort ends after 5 s', async () => {
+	jest.useFakeTimers()
+	const { a } = setup()
 	let controller!: ReadableStreamDefaultController<UIMessageChunk>
 	const stream = new ReadableStream<UIMessageChunk>({
 		start(c) {
@@ -620,7 +645,9 @@ test('a stopped turn whose stream ignores the abort ends after stopTimeoutMs', a
 	const response = await a.streams.start({ threadKey: 't', stream, abort })
 	controller.enqueue({ type: 'start' })
 	await a.streams.stop('t') // a tool that ignores the signal keeps the stream open
-	const chunks = await collect(response)
+	const reading = collect(response)
+	await advance(5_000, 100)
+	const chunks = await reading
 	expect(chunks.map((c) => c.type)).toEqual(['start', 'abort'])
 })
 
@@ -638,15 +665,16 @@ test('a failed liveness read keeps a cross-replica reader waiting', async () => 
 			return replaced
 		}
 	}
-	const { a, b } = setup({ locator, idleTimeoutMs: 10 })
+	jest.useFakeTimers()
+	const { a, b } = setup({ locator })
 	const turn = source()
 	await a.streams.start({ threadKey: 't', ...turn })
 	turn.begin()
 	turn.text('Hel')
-	await tick()
+	await advance(10)
 	const reading = collect(await b.streams.reconnect('t'))
 	failReads = true
-	await tick(50) // several idle checks fail
+	await advance(30_000, 100) // several idle checks fail
 	failReads = false
 	turn.text('lo')
 	turn.end()
@@ -692,14 +720,7 @@ function fakeUpstash() {
 			const value = values.get(key)
 			return value === undefined ? null : parsed(value)
 		},
-		set: async (key, value) => {
-			const replaced = values.get(key)
-			values.set(key, value)
-			return replaced === undefined ? null : parsed(replaced)
-		},
 		eval: async () => 0,
-		del: async (key) => void values.delete(key),
-		pexpire: async () => 1,
 		expire: async () => 1,
 		publish: async (channel, message) => {
 			for (const handler of channels.get(channel) ?? [])
@@ -747,24 +768,30 @@ test('upstashRedis takes an @upstash/redis client as is', () => {
 
 test('upstashRedis: cross-replica reconnect and stop by polling', async () => {
 	const upstash = fakeUpstash()
+	const locators = new Map<string, string>()
+	const locator: ResumableLocator = {
+		read: async (threadKey) => locators.get(threadKey) ?? null,
+		write: async (threadKey, value) => {
+			const replaced = locators.get(threadKey) ?? null
+			locators.set(threadKey, value)
+			return replaced
+		}
+	}
 	let created = 0
-	const replica = (replicaId: string) => {
+	const replica = () => {
 		const streams = createResumableStreams({
-			redis: upstashRedis(
-				() => {
-					created++
-					return upstash.client()
-				},
-				{ pollMs: 5 }
-			),
-			replicaId,
+			redis: upstashRedis(() => {
+				created++
+				return upstash.client()
+			}),
+			locator,
 			logger: { warn() {} }
 		})
 		open.push(streams)
 		return streams
 	}
-	const a = replica('a')
-	const b = replica('b')
+	const a = replica()
+	const b = replica()
 	expect(created).toBe(0) // the client is created on first use
 	const turn = source()
 	const response = await a.start({ threadKey: 't', ...turn })
@@ -773,8 +800,8 @@ test('upstashRedis: cross-replica reconnect and stop by polling', async () => {
 	await tick()
 	const reading = collect(await b.reconnect('t'))
 	const pollsBefore = upstash.xreads()
-	await tick(30)
-	expect(upstash.xreads()).toBeGreaterThan(pollsBefore + 2) // no blocking XREAD: it polls
+	await tick(650)
+	expect(upstash.xreads()).toBeGreaterThan(pollsBefore + 2) // no blocking XREAD: it polls every 200 ms
 	turn.text('lo')
 	turn.end()
 	const chunks = await reading
@@ -804,8 +831,7 @@ test('multiplexed cross-replica streaming (xread) opens zero per-reconnect reade
 	const bus = new FakeRedis()
 	let readerOpens = 0
 	const withXread = () => {
-		const c = bus.client()
-		const base = c.redis
+		const { redis: base, locator } = bus.client()
 		const redis: ResumableRedis = {
 			...base,
 			xread: async (key, afterId) =>
@@ -817,18 +843,10 @@ test('multiplexed cross-replica streaming (xread) opens zero per-reconnect reade
 				return base.reader()
 			}
 		}
-		return redis
+		return createResumableStreams({ redis, locator, logger: { warn() {} } })
 	}
-	const a = createResumableStreams({
-		redis: withXread(),
-		replicaId: 'a',
-		logger: { warn() {} }
-	})
-	const b = createResumableStreams({
-		redis: withXread(),
-		replicaId: 'b',
-		logger: { warn() {} }
-	})
+	const a = withXread()
+	const b = withXread()
 	open.push(a, b)
 
 	const turn = source()
@@ -862,120 +880,4 @@ test('multiplexed cross-replica streaming (xread) opens zero per-reconnect reade
 	expect(textOf(c2)).toBe('Hello!')
 	expect(textOf(c3)).toBe('Hello!')
 	expect(readerOpens).toBe(0)
-})
-
-test('createChatCoordinator shares one key for lock + locator and releases lock during grace window', async () => {
-	const bus = new FakeRedis()
-	const base = bus.client().redis
-	// Simulate the 4 unified-key Lua scripts in memory so the single-key path runs end-to-end
-	const evalRedis: ResumableRedis & {
-		setIfAbsent: (key: string, value: string, ttlMs: number) => Promise<boolean>
-		deleteIfEquals: (key: string, value: string) => Promise<void>
-		expireIfEquals: (
-			key: string,
-			value: string,
-			ttlMs: number
-		) => Promise<boolean>
-	} = {
-		...base,
-		setIfAbsent: async () => true,
-		deleteIfEquals: async () => {},
-		expireIfEquals: async () => true,
-		eval: async (script, keys, args) => {
-			const key = keys[0]!
-			const entry = bus.values.get(key)
-			const current =
-				entry && entry.expiresAt > Date.now() ? entry.value : undefined
-			if (script.includes('not v or string.sub')) {
-				// CLAIM_COORDINATED_SCRIPT
-				const [token, ttlMs] = args as [string, number]
-				if (!current || current.startsWith('grace|')) {
-					bus.values.set(key, {
-						value: token,
-						expiresAt: Date.now() + ttlMs
-					})
-					return 1
-				}
-				return 0
-			}
-			if (script.includes('PEXPIRE') && args.length === 2) {
-				// RENEW_COORDINATED_SCRIPT
-				const [token, ttlMs] = args as [string, number]
-				if (current === token || current?.startsWith(`${token}|`)) {
-					bus.values.set(key, { value: current, expiresAt: Date.now() + ttlMs })
-					return 1
-				}
-				return 0
-			}
-			if (script.includes('grace|') && args.length === 2) {
-				// RELEASE_COORDINATED_SCRIPT
-				const [token, graceMs] = args as [string, number]
-				if (!current) return 0
-				if (current === token) {
-					bus.values.delete(key)
-					return 1
-				}
-				if (!current.startsWith(`${token}|`)) return 0
-				const loc = current.slice(token.length + 1)
-				if (loc === '') {
-					bus.values.delete(key)
-				} else {
-					bus.values.set(key, {
-						value: `grace|${loc}`,
-						expiresAt: Date.now() + graceMs
-					})
-				}
-				return 1
-			}
-			// WRITE_LOCATOR_SCRIPT
-			const [token, loc, ttlMs] = args as [string, string, number]
-			if (current === token) {
-				bus.values.set(key, {
-					value: `${token}|${loc}`,
-					expiresAt: Date.now() + ttlMs
-				})
-				return null
-			}
-			if (!current?.startsWith(`${token}|`)) return null
-			const prev = current.slice(token.length + 1)
-			bus.values.set(key, {
-				value: `${token}|${loc}`,
-				expiresAt: Date.now() + ttlMs
-			})
-			return prev
-		}
-	}
-	const coord = createChatCoordinator({
-		redis: evalRedis,
-		replicaId: 'r1',
-		graceMs: 200,
-		logger: { warn() {} }
-	})
-	open.push(coord.resumable)
-
-	const release = await coord.lock({ threadId: 't1' })
-	expect(release).not.toBeNull()
-	// Busy thread is locked
-	expect(await coord.lock({ threadId: 't1' })).toBeNull()
-
-	const turn = source()
-	const stream = await coord.resumable.start({
-		threadKey: 't1',
-		resourceId: 'u1',
-		...turn
-	})
-	turn.begin()
-	turn.text('Done')
-	turn.end()
-	await collect(stream)
-	await release!()
-
-	// Lock is free while the completed answer is still reconnectable during grace
-	const secondLock = await coord.lock({ threadId: 't1' })
-	expect(secondLock).not.toBeNull()
-	await secondLock!()
-
-	const replayed = await coord.resumable.reconnect('t1')
-	expect(replayed).not.toBeNull()
-	expect(textOf(await collect(replayed))).toBe('Done')
 })

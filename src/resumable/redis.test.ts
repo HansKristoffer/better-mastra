@@ -28,7 +28,8 @@ describe('bunRedis with a connect of its own', () => {
 		})
 
 		// When resumable streams use it
-		await redis.set('locator', 'owner', 1_000)
+		await redis.get('locator')
+		await redis.eval('return 1', ['lock'], ['token', 500])
 		const unsubscribe = await redis.subscribe('control', () => {})
 		const reader = await redis.reader()
 		await reader.xread('spill', '0', 50)
@@ -37,7 +38,8 @@ describe('bunRedis with a connect of its own', () => {
 
 		// Then commands go to the client, the rest to new connections
 		expect(log).toEqual([
-			'commands: SET locator owner PX 1000 GET',
+			'commands: GET locator',
+			'commands: EVAL return 1 1 lock token 500',
 			'connection 1: SUBSCRIBE control',
 			'connection 2: XREAD BLOCK 50 STREAMS spill 0',
 			'connection 1: close',

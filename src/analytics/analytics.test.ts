@@ -13,7 +13,6 @@ import {
 	createPostHogCapture,
 	POSTHOG_EU_HOST,
 	type PostHogEvent,
-	posthogGenerations,
 	readModelCalls,
 	readTurnTraceId,
 	StripContentProcessor,
@@ -51,8 +50,7 @@ describe('StripContentProcessor', () => {
 				usage: { inputTokens: 1_200 },
 				instructions: 'You are Astrid.',
 				prompt: 'Hvad bruger jeg på mad?',
-				tools: [{ name: 'lookup' }],
-				screen: 'budget'
+				tools: [{ name: 'lookup' }]
 			},
 			errorInfo: {
 				message: 'Provider returned 400',
@@ -60,9 +58,7 @@ describe('StripContentProcessor', () => {
 			}
 		} as unknown as AnySpan
 
-		const processed = new StripContentProcessor({
-			attributes: ['screen']
-		}).process(span)
+		const processed = new StripContentProcessor().process(span)
 
 		expect(processed).toBe(span)
 		expect(JSON.parse(JSON.stringify(span))).toEqual({
@@ -110,7 +106,7 @@ describe("reading a turn's model calls", () => {
 
 	test('reads the steps a real turn hands its usage sink', async () => {
 		// Given a turn that calls a tool and then answers: two model calls
-		const sent: Parameters<ReturnType<typeof posthogGenerations>>[0][] = []
+		const sent: { steps: readonly unknown[]; modelId: string }[] = []
 		const harness = createHarness({
 			replies: [
 				toolCallReply(LOOKUP_TOOL, { category: 'food' }),
@@ -163,38 +159,6 @@ describe('PostHog LLM analytics', () => {
 			}
 		})
 		expect(JSON.stringify(event)).not.toContain('4.200 kr.')
-	})
-
-	test('sends one generation per model call of a traced turn, and none for a user it must not track', () => {
-		const captured: PostHogEvent[] = []
-		const sink = posthogGenerations<{ userId: string; consents: boolean }>({
-			capture: (event) => void captured.push(event),
-			identify: (scope, labels) =>
-				scope.consents
-					? { distinctId: scope.userId, sessionId: String(labels.sessionId) }
-					: undefined,
-			provider: 'openrouter'
-		})
-		const turn = {
-			labels: { sessionId: 's-1' },
-			modelId: 'fallback-model',
-			steps: [STEP, STEP]
-		}
-
-		sink({ ...turn, scope: { userId: 'user-1', consents: true } })
-		sink({ ...turn, scope: { userId: 'user-2', consents: false } })
-		// A turn without a trace sends nothing rather than events under another id
-		sink({
-			...turn,
-			steps: [{ ...STEP, response: { id: 'gen-2' } }],
-			scope: { userId: 'user-1', consents: true }
-		})
-
-		expect(captured).toHaveLength(2)
-		expect(captured[0]).toMatchObject({
-			distinctId: 'user-1',
-			properties: { $ai_trace_id: 'trace-1', $ai_session_id: 's-1' }
-		})
 	})
 
 	test('posts to the capture API and never throws', async () => {
@@ -252,22 +216,7 @@ describe('PostHog LLM analytics', () => {
 		})(event)
 	})
 
-	test('reads AI SDK 7 inputTokenDetails cache counts and batches multi-step generations in one POST', async () => {
-		const requests: { url: string; body: Record<string, unknown> }[] = []
-		const capture = createPostHogCapture({
-			apiKey: 'phc_test',
-			host: POSTHOG_EU_HOST,
-			fetch: (async (url: string, init: RequestInit) => {
-				requests.push({ url, body: JSON.parse(String(init.body)) })
-				return new Response(null, { status: 200 })
-			}) as unknown as typeof fetch
-		})
-		const sink = posthogGenerations<{ userId: string }>({
-			capture,
-			identify: (scope) => ({ distinctId: scope.userId }),
-			provider: 'anthropic',
-			traceId: () => 'fallback-trace'
-		})
+	test('reads AI SDK 7 inputTokenDetails cache counts', () => {
 		const v7Step = {
 			usage: {
 				inputTokens: 1_000,
@@ -278,21 +227,8 @@ describe('PostHog LLM analytics', () => {
 			response: { id: 'gen-v7', modelId: 'claude-sonnet-4-6' }
 		}
 
-		await sink({
-			scope: { userId: 'u1' },
-			labels: {},
-			modelId: 'claude-sonnet-4-6',
-			steps: [v7Step, v7Step]
-		})
-
-		expect(requests).toHaveLength(1)
-		expect(requests[0]?.url).toBe('https://eu.i.posthog.com/batch/')
-		const batch = requests[0]?.body.batch as Record<string, unknown>[]
-		expect(batch).toHaveLength(2)
-		expect(batch[0]?.properties).toMatchObject({
-			$ai_trace_id: 'fallback-trace',
-			$ai_cache_read_input_tokens: 800,
-			$ai_cache_creation_input_tokens: 100
-		})
+		expect(readModelCalls([v7Step], 'claude-sonnet-4-6')).toMatchObject([
+			{ cacheReadTokens: 800, cacheWriteTokens: 100 }
+		])
 	})
 })
