@@ -9,21 +9,16 @@ import { type Logger, silentLogger } from '../models/route.js'
  */
 export async function shutdown(input: {
 	resumable?: { close: () => Promise<void> }
-	mastra?: { shutdown: (options?: { drainTimeout?: number }) => Promise<void> }
+	mastra?: { shutdown: () => Promise<void> }
 	memory?: { settled: () => Promise<void> }
 	storage?: { close: () => Promise<void> }
-	drainTimeout?: number
 	logger?: Logger
 }) {
 	const logger = input.logger ?? silentLogger
 	try {
 		await input.resumable?.close()
 		await input.memory?.settled()
-		await input.mastra?.shutdown(
-			input.drainTimeout === undefined
-				? undefined
-				: { drainTimeout: input.drainTimeout }
-		)
+		await input.mastra?.shutdown()
 	} finally {
 		await input.storage?.close()
 		logger.info('Mastra shut down', {
