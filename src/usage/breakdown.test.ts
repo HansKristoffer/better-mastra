@@ -108,43 +108,24 @@ describe('readUsageBreakdown', () => {
 })
 
 describe('averageCostPerGroup and medianCostPerGroup', () => {
-	test('should average and take the median over the groups with a recorded cost', () => {
-		// Given four users, one of them without a recorded cost
-		const rows = [
-			usageRow(0.01),
-			usageRow(0.05),
-			usageRow(0.03),
-			usageRow(undefined)
-		]
+	test.each([
+		// A user without a recorded cost is not counted as free
+		[
+			'odd groups, one without a cost',
+			[0.01, 0.05, 0.03, undefined],
+			0.03,
+			0.03
+		],
+		// The median lies between the second and third cost
+		['an even number of groups', [0.04, 0.01, 0.02, 0.1], 0.0425, 0.03],
+		['no recorded cost', [undefined, undefined], undefined, undefined]
+	] as const)('should summarise %s', (_name, costs, average, median) => {
+		const rows = costs.map(usageRow)
+		const near = (value: number | undefined) =>
+			value === undefined ? undefined : expect.closeTo(value)
 
-		// When the cost per user is summarised
-		const average = averageCostPerGroup(rows)
-		const median = medianCostPerGroup(rows)
-
-		// Then the user without a cost is not counted as free
-		expect(average).toBeCloseTo(0.03)
-		expect(median).toBeCloseTo(0.03)
-	})
-
-	test('should take the middle of the two middle costs for an even number of groups', () => {
-		// Given four users with a recorded cost
-		const rows = [usageRow(0.04), usageRow(0.01), usageRow(0.02), usageRow(0.1)]
-
-		// When the median cost per user is taken
-		const median = medianCostPerGroup(rows)
-
-		// Then it lies between the second and third cost
-		expect(median).toBeCloseTo(0.03)
-	})
-
-	test('should have no average or median without a recorded cost', () => {
-		// Given users without a recorded cost
-		const rows = [usageRow(undefined), usageRow(undefined)]
-
-		// When the cost per user is summarised
-		// Then there is nothing to summarise
-		expect(averageCostPerGroup(rows)).toBeUndefined()
-		expect(medianCostPerGroup(rows)).toBeUndefined()
+		expect(averageCostPerGroup(rows)).toEqual(near(average))
+		expect(medianCostPerGroup(rows)).toEqual(near(median))
 	})
 })
 

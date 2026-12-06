@@ -35,23 +35,7 @@ describe('the chat turn on the direct Anthropic route', () => {
 			// Given a turn on Claude through Anthropic's own API, whose request is captured
 			fetchStub = stubFetch(() => new Response('{}', { status: 400 }))
 			const model = anthropicRoute('test-key').model('claude-sonnet-5-5')
-			const harness = createHarness({
-				overrides: {
-					prepare: async ({ scope }) => {
-						const { requestContext } = await import('./turnFixtures.test.js')
-
-						return {
-							requestContext: requestContext.create(scope),
-							plan: {
-								instructions,
-								signal: 'Now on the budget page.',
-								model,
-								maxSteps: 2
-							}
-						}
-					}
-				}
-			})
+			const harness = createHarness({ plan: { instructions, model } })
 
 			// When the user asks
 			await readTurn(await harness.run({ messages: [userMessage('Hvad nu?')] }))
