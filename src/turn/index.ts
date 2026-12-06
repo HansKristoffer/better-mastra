@@ -96,7 +96,6 @@ export {
 	deleteResourceThreads,
 	type DeleteThreadResult,
 	deleteThreadEverywhere,
-	ownsThread,
 	sweepAbandonedRuns,
 	type AbandonedRun,
 	sweepOldThreads,

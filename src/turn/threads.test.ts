@@ -1,6 +1,5 @@
 import { describe, expect, spyOn, test } from 'bun:test'
 import type { MastraDBMessage } from '@mastra/core/memory'
-import { getToolName, isToolUIPart } from 'ai'
 
 import { InMemoryStore } from '@mastra/core/storage'
 
@@ -8,7 +7,6 @@ import {
 	type AnswerRating,
 	createThreadHandlers,
 	deleteResourceThreads,
-	ownsThread,
 	sweepAbandonedRuns,
 	sweepOldThreads
 } from './threads.js'
@@ -28,7 +26,6 @@ function handlersFor(harness: ReturnType<typeof createHarness>) {
 	return createThreadHandlers<Scope>({
 		memory: harness.memory,
 		resourceId: (scope) => `${scope.organizationId}:${scope.userId}`,
-		userId: (scope) => scope.userId,
 		agent: harness.mastra.getAgentById('chat')
 	})
 }
@@ -67,7 +64,7 @@ describe('createThreadHandlers', () => {
 		})
 	})
 
-	test('should join an answer resumed after a tool result, or only after the parts isResumePoint names', async () => {
+	test('should join an answer resumed after a tool result', async () => {
 		// Given a stored answer that ends in a tool's result and its continuation
 		const harness = createHarness({ replies: [] })
 		const { threadId, resourceId } = harness.threadKey
@@ -105,22 +102,14 @@ describe('createThreadHandlers', () => {
 			]
 		})
 
-		// When it is read with the default and with a predicate that skips that tool
+		// When it is read
 		const joined = await handlersFor(harness).get(SCOPE, { threadId })
-		const apart = await createThreadHandlers<Scope>({
-			memory: harness.memory,
-			resourceId: (scope) => `${scope.organizationId}:${scope.userId}`,
-			userId: (scope) => scope.userId,
-			isResumePoint: (part) =>
-				isToolUIPart(part) && getToolName(part) === 'openScreen'
-		}).get(SCOPE, { threadId })
 
-		// Then the default joins the two answers under the first id, the predicate keeps them apart
+		// Then the two answers are one, under the first id
 		expect(joined?.messages.map((m) => m.id)).toEqual(['u1', 'a1'])
 		expect(joined?.messages[1]?.parts.at(-1)).toEqual(
 			expect.objectContaining({ type: 'text', text: '1.200 kr.' })
 		)
-		expect(apart?.messages.map((m) => m.id)).toEqual(['u1', 'a1', 'a2'])
 	})
 
 	test('should page older messages with the cursor', async () => {
@@ -201,7 +190,6 @@ describe('createThreadHandlers', () => {
 		const threads = createThreadHandlers<Scope>({
 			memory: harness.memory,
 			resourceId: (scope) => `${scope.organizationId}:${scope.userId}`,
-			userId: (scope) => scope.userId,
 			lock: async () => null
 		})
 
@@ -216,7 +204,6 @@ describe('createThreadHandlers', () => {
 		const threads = createThreadHandlers<Scope>({
 			memory: harness.memory,
 			resourceId: (scope) => `${scope.organizationId}:${scope.userId}`,
-			userId: (scope) => scope.userId,
 			resumable: {
 				resourceOf: async (threadId) =>
 					threadId === 'running' ? 'org-1:user-1' : null
@@ -229,27 +216,6 @@ describe('createThreadHandlers', () => {
 		expect(await threads.ownsThread(SCOPE, 'running')).toBe(true)
 		expect(await threads.ownsThread(STRANGER, 'running')).toBe(false)
 		expect(await threads.ownsThread(SCOPE, 'never-sent')).toBeUndefined()
-	})
-
-	test('should not hand a running first turn of a shared resource to another member when belongsTo is set', async () => {
-		// Given a resource shared by an organization, a belongsTo that checks the
-		// thread's author, and a first turn still running before its thread is stored
-		const harness = createHarness()
-		const threads = createThreadHandlers<Scope>({
-			memory: harness.memory,
-			resourceId: (scope) => scope.organizationId,
-			userId: (scope) => scope.userId,
-			belongsTo: (thread, scope) => thread.metadata?.userId === scope.userId,
-			resumable: {
-				resourceOf: async (threadId) =>
-					threadId === 'running' ? 'org-1' : null
-			}
-		})
-
-		// When another member of the organization asks for it
-		// Then it is not theirs to reconnect to or stop
-		expect(await threads.ownsThread(STRANGER, 'running')).toBeUndefined()
-		expect(await threads.ownsThread(SCOPE, 'running')).toBeUndefined()
 	})
 
 	test('should not rate a message that is not an answer in the thread', async () => {
@@ -265,7 +231,24 @@ describe('createThreadHandlers', () => {
 		expect(rated).toBe(false)
 	})
 
-	test("should keep ratings in the app's own store, without observability", async () => {
+	test('should refuse to rate an answer without a ratings store', async () => {
+		const harness = createHarness({ replies: [textReply('Hej!')] })
+		await readTurn(await harness.run({ messages: [userMessage('Hej')] }))
+		const threads = handlersFor(harness)
+		const { threadId } = harness.threadKey
+		const page = await threads.get(SCOPE, { threadId })
+
+		expect(page?.ratings).toEqual({})
+		await expect(
+			threads.rate(SCOPE, {
+				threadId,
+				messageId: page?.messages.at(-1)?.id ?? '',
+				rating: 'up'
+			})
+		).rejects.toThrow('Rating answers needs a `ratings` store.')
+	})
+
+	test("should keep ratings in the app's own store", async () => {
 		// Given an answered turn and a rating store of the app's
 		const harness = createHarness({ replies: [textReply('Hej!')] })
 		await readTurn(await harness.run({ messages: [userMessage('Hej')] }))
@@ -273,7 +256,6 @@ describe('createThreadHandlers', () => {
 		const threads = createThreadHandlers<Scope>({
 			memory: harness.memory,
 			resourceId: (scope) => `${scope.organizationId}:${scope.userId}`,
-			userId: (scope) => scope.userId,
 			ratings: {
 				read: async (_scope, _thread, answerIds) =>
 					Object.fromEntries(
@@ -306,23 +288,6 @@ describe('createThreadHandlers', () => {
 		expect((await threads.get(SCOPE, { threadId }))?.ratings).toEqual({
 			[answer?.id ?? '']: { rating: 'down', reason: 'Too long' }
 		})
-	})
-})
-
-describe('ownsThread', () => {
-	test('should answer for the owner, refuse another resource, and leave a new thread undecided', async () => {
-		const harness = createHarness()
-		await readTurn(await harness.run({ messages: [userMessage('Hej')] }))
-		const { threadId, resourceId } = harness.threadKey
-		const memory = harness.memory
-
-		expect(await ownsThread({ memory, threadId, resourceId })).toBe(true)
-		expect(
-			await ownsThread({ memory, threadId, resourceId: 'org-1:user-2' })
-		).toBe(false)
-		expect(
-			await ownsThread({ memory, threadId: 'never-sent', resourceId })
-		).toBeUndefined()
 	})
 })
 
@@ -446,7 +411,7 @@ describe('sweepOldThreads', () => {
 })
 
 test('should sweep every expired thread, not only the first batch, and keep live ones', async () => {
-	// Given more expired threads than two batches hold, a foreign one and a live one
+	// Given more expired threads than two rounds hold, one that fails to delete and a live one
 	const harness = createHarness()
 	const saveThread = (id: string, ageDays: number) => {
 		const at = new Date(Date.now() - ageDays * 86_400_000)
@@ -462,24 +427,30 @@ test('should sweep every expired thread, not only the first batch, and keep live
 		})
 	}
 	await Promise.all(
-		Array.from({ length: 25 }, (_, i) => saveThread(`old-${i}`, 120))
+		Array.from({ length: 450 }, (_, i) => saveThread(`old-${i}`, 120))
 	)
-	await saveThread('foreign-old', 121)
+	await saveThread('failing-old', 121)
 	await saveThread('live', 3)
+	const deleteThread = harness.memory.deleteThread.bind(harness.memory)
+	spyOn(harness.memory, 'deleteThread').mockImplementation(async (id) => {
+		if (id === 'failing-old') throw new Error('delete failed')
+		await deleteThread(id)
+	})
 
-	// When sweeping in batches of ten, leaving the foreign thread alone
+	// When sweeping, with one thread failing to delete
+	const failures: string[] = []
 	const result = await sweepOldThreads({
 		memory: harness.memory,
 		olderThan: new Date(Date.now() - 90 * 86_400_000),
-		batchSize: 10,
-		filter: (thread) => thread.id.startsWith('old-')
+		onError: (_error, threadId) => failures.push(threadId)
 	})
 
-	// Then every expired chat thread is gone and the rest stay
+	// Then every other expired thread is gone, the failing one is reported once and the live one stays
 	const { threads } = await harness.memory.listThreads({ perPage: false })
-	expect(result).toEqual({ deleted: 25, failed: 0 })
+	expect(result).toEqual({ deleted: 450, failed: 1 })
+	expect(failures).toEqual(['failing-old'])
 	expect(threads.map((thread) => thread.id).sort()).toEqual([
-		'foreign-old',
+		'failing-old',
 		'live'
 	])
 })
@@ -592,28 +563,4 @@ describe('sweepAbandonedRuns', () => {
 
 		expect(deleted).toBe(1)
 	})
-})
-
-test('ownsThread checks resumable.resourceOf for a turn-1 thread not yet in memory', async () => {
-	const memory = {
-		getThreadById: async () => null
-	} as unknown as Parameters<typeof ownsThread>[0]['memory']
-
-	expect(
-		await ownsThread({
-			memory,
-			threadId: 'new-thread',
-			resourceId: 'user-a',
-			resumable: { resourceOf: async () => 'user-a' }
-		})
-	).toBe(true)
-
-	expect(
-		await ownsThread({
-			memory,
-			threadId: 'new-thread',
-			resourceId: 'user-b',
-			resumable: { resourceOf: async () => 'user-a' }
-		})
-	).toBe(false)
 })
