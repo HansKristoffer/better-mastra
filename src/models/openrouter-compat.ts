@@ -16,29 +16,15 @@ import { getErrorMessage, isRecord } from 'hanzio'
 
 /**
  * True for OpenRouter-hosted Anthropic models, the only ones that need the
- * strip: Grok's own reasoning round-trip is left intact. The model arrives as
- * a router id (`openrouter/anthropic/...`) or as a resolved language model
- * (`{ provider: 'openrouter', modelId: 'anthropic/...' }`).
+ * strip: Grok's own reasoning round-trip is left intact.
  */
-export function isOpenRouterRoutedAnthropicModel(model: unknown): boolean {
-	if (typeof model === 'string') {
-		return /^openrouter\/anthropic\//i.test(model)
-	}
-	if (!isRecord(model)) return false
-
-	const provider =
-		typeof model.provider === 'string' ? model.provider.toLowerCase() : ''
-	const modelId =
-		typeof model.modelId === 'string'
-			? model.modelId
-			: typeof model.id === 'string'
-				? model.id
-				: ''
-
-	if (provider.startsWith('openrouter') && /^anthropic\//i.test(modelId)) {
-		return true
-	}
-	return /^openrouter\/anthropic\//i.test(modelId)
+function isOpenRouterRoutedAnthropicModel(model: {
+	provider: string
+	modelId: string
+}) {
+	return (
+		/^openrouter/i.test(model.provider) && /^anthropic\//i.test(model.modelId)
+	)
 }
 
 /**
@@ -46,7 +32,7 @@ export function isOpenRouterRoutedAnthropicModel(model: unknown): boolean {
  * `openrouter` key when nothing else is left. `undefined` when there was
  * nothing to strip, so callers can skip copying the message.
  */
-export function stripOpenRouterReasoningDetails<
+function stripOpenRouterReasoningDetails<
 	TOptions extends { openrouter?: unknown }
 >(providerOptions: TOptions | undefined): TOptions | undefined {
 	if (!providerOptions) return undefined

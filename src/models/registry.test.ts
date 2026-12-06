@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from 'bun:test'
 import { generateText, streamText, tool } from 'ai'
 import { z } from 'zod'
 import { openRouterPrivacyRouting } from './openrouter'
+import { openRouterRoute } from './providers/openrouter'
 import { extractRequestyCostUsd } from './providers/requesty'
 import { parseModelId } from './modelId'
 import { createLlmRegistry } from './registry'
@@ -18,11 +19,16 @@ const keys = {
 }
 const llms = await createLlmRegistry({ keys })
 const privacy = await createLlmRegistry({
-	keys: { openrouter: 'synthetic-assistant-key' },
-	openRouterRouting: openRouterPrivacyRouting({
-		'anthropic/claude-sonnet-5.5': 'google-vertex/europe',
-		'anthropic/claude-haiku-5.5': 'google-vertex/europe'
-	})
+	keys: {},
+	routes: {
+		openrouter: openRouterRoute({
+			apiKey: 'synthetic-assistant-key',
+			routing: openRouterPrivacyRouting({
+				'anthropic/claude-sonnet-5.5': 'google-vertex/europe',
+				'anthropic/claude-haiku-5.5': 'google-vertex/europe'
+			})
+		})
+	}
 })
 
 let restore = () => {}
