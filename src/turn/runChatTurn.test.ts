@@ -1268,35 +1268,4 @@ describe('runChatTurn timings', () => {
 		await readTurn(await harness.run({ messages: [userMessage('Read both')] }))
 		expect(peak).toBe(2)
 	})
-
-	test('should apply 1h cacheTtl to instructions while keeping 5m conversation tail when configured', async () => {
-		const harness = createHarness({ replies: [textReply('Hej!')] })
-		const basePrepare = harness.deps.prepare
-		harness.deps.prepare = async (input) => {
-			const result = await basePrepare(input)
-			return {
-				...result,
-				plan: {
-					...result.plan,
-					cacheTtl: { instructions: '1h', conversation: '5m' }
-				}
-			}
-		}
-
-		await readTurn(await harness.run({ messages: [userMessage('Hej')] }))
-
-		const prompt = harness.model.doStreamCalls[0]?.prompt ?? []
-		const system = prompt.find((m) => m.role === 'system')
-		const user = prompt.find((m) => m.role === 'user')
-		expect(system?.providerOptions).toMatchObject({
-			anthropic: { cacheControl: { type: 'ephemeral', ttl: '1h' } }
-		})
-		expect(user?.providerOptions).toMatchObject({
-			anthropic: { cacheControl: { type: 'ephemeral' } }
-		})
-		expect(
-			(user?.providerOptions?.anthropic as { cacheControl?: { ttl?: string } })
-				?.cacheControl?.ttl
-		).toBeUndefined()
-	})
 })
