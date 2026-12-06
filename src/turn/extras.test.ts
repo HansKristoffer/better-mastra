@@ -3,7 +3,7 @@ import { createTool } from '@mastra/core/tools'
 import { z } from 'zod'
 
 import { defineModelArms, threadBucket } from './modelArms.js'
-import { measurePromptBudget } from './promptBudget.js'
+import { diffPromptPrefixes, measurePromptBudget } from './promptBudget.js'
 import { promptVersion } from './promptVersion.js'
 import { deriveThreadTitle } from './title.js'
 import type { TurnFinishedEvent } from './runChatTurn.js'
@@ -139,100 +139,42 @@ describe('the turn metadata and scoring', () => {
 		expect(scored).toHaveLength(2)
 		expect(scored[1]?.labels.arm).toBe(scored[0]?.labels.arm)
 	})
-
-	test('should read the thread again after the answer only when it has a title or a value to write', async () => {
-		// Given a turn that counts the thread reads made after it finished
-		const countReadsAfterFinish = async (
-			overrides: Parameters<typeof createHarness>[0],
-			turns: number
-		) => {
-			let reads = 0
-			let readsAtFinish = 0
-			const harness = createHarness({
-				...overrides,
-				overrides: {
-					...overrides?.overrides,
-					sinks: {
-						turnFinished: () => {
-							readsAtFinish = reads
-						}
-					}
-				}
-			})
-			const read = harness.memory.getThreadById.bind(harness.memory)
-			harness.memory.getThreadById = (args) => {
-				reads += 1
-
-				return read(args)
-			}
-			const messages = [userMessage('Første')]
-
-			for (let turn = 0; turn < turns; turn += 1) {
-				const { message } = await readTurn(await harness.run({ messages }))
-				messages.push(message!, userMessage('Næste'))
-			}
-
-			return reads - readsAtFinish
-		}
-
-		// A turn without a title or metadata reads nothing after the answer
-		expect(
-			await countReadsAfterFinish({ overrides: { deriveTitle: false } }, 1)
-		).toBe(0)
-		// A new thread gets its title, which takes the read
-		expect(await countReadsAfterFinish({}, 1)).toBe(1)
-		// A thread that has its title needs nothing more
-		expect(await countReadsAfterFinish({}, 2)).toBe(0)
-	})
 })
 
-describe('createReplySuggestionsAgent', () => {
-	test("should send the agent's provider options with the replies' model call", async () => {
-		// Given a replies agent told to run at a low reasoning effort
-		const { Mastra } = await import('@mastra/core/mastra')
-		const { MockLanguageModelV4 } = await import('ai/test')
-		const { simulateReadableStream } = await import('ai')
-		const { createReplySuggestionsAgent, sendReplySuggestions } =
-			await import('./replySuggestions.js')
-		const calls: unknown[] = []
-		const model = new MockLanguageModelV4({
-			doStream: async (options) => {
-				calls.push(options.providerOptions)
-
-				return {
-					stream: simulateReadableStream({
-						chunks: textReply('{"suggestions":["Ja tak"]}')
-					})
-				}
-			}
+describe('diffPromptPrefixes', () => {
+	test('reports zero drift when prefixes match and pinpoints tool/instruction diffs when they diverge', async () => {
+		const toolA = createTool({
+			id: 'a',
+			description: 'A',
+			inputSchema: z.object({}),
+			execute: async () => 'a'
 		})
-		const mastra = new Mastra({
-			logger: false,
-			agents: {
-				replies: createReplySuggestionsAgent({
-					id: 'replies',
-					instructions: 'Write replies.',
-					model: () => model,
-					providerOptions: { openrouter: { reasoning: { effort: 'low' } } }
-				})
-			}
+		const toolB = createTool({
+			id: 'b',
+			description: 'B',
+			inputSchema: z.object({}),
+			execute: async () => 'b'
 		})
-		const sent: unknown[] = []
-
-		// When the replies are written
-		await sendReplySuggestions({
-			mastra,
-			agentId: 'replies',
-			question: 'Skal jeg?',
-			answer: 'Det kan du.',
-			signal: new AbortController().signal,
-			send: (chunk) => sent.push(chunk)
+		const toolC = createTool({
+			id: 'c',
+			description: 'C',
+			inputSchema: z.object({}),
+			execute: async () => 'c'
 		})
 
-		// Then the model call carried them, and the replies still arrived
-		expect(calls[0]).toMatchObject({
-			openrouter: { reasoning: { effort: 'low' } }
+		const a = {
+			instructions: ['Shared rules', 'Org rules'],
+			tools: { a: toolA, b: toolB }
+		}
+		expect((await diffPromptPrefixes(a, { ...a })).cacheStable).toBe(true)
+
+		const diff = await diffPromptPrefixes(a, {
+			instructions: ['Shared rules', 'Other org'],
+			tools: { a: toolA, c: toolC }
 		})
-		expect(sent.length).toBeGreaterThan(0)
+		expect(diff.cacheStable).toBe(false)
+		expect(diff.firstChangedBlockIndex).toBe(1)
+		expect(diff.addedTools).toEqual(['c'])
+		expect(diff.removedTools).toEqual(['b'])
 	})
 })

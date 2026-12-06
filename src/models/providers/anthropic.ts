@@ -17,40 +17,23 @@ const NO_SAMPLING_MODELS = new Set(['claude-sonnet-5-5', 'claude-haiku-5-5'])
 /** Anthropic allows at most four cache breakpoints across tools, system and messages (automatic caching takes one). */
 const ANTHROPIC_MAX_BREAKPOINTS = 4
 
-export interface AnthropicRouteOptions {
-	/**
-	 * Prompt-cache TTL for Anthropic's automatic top-level `cacheControl`
-	 * (`'5m'` default, or `'1h'` extended). Ignored when explicit markers in the
-	 * prompt use a shorter TTL, since Anthropic requires longest-TTL-first.
-	 */
-	readonly cacheTtl?: '5m' | '1h'
-}
-
 /**
  * Claude on Anthropic's own API. Claude caches only when asked:
  * `cacheControl` at the request level is Anthropic's automatic mode, where the
  * breakpoint sits on the last block and moves forward, so a turn's tool hops
  * and every later turn read the conversation so far at 0.1x input price
- * (writes cost 1.25x for 5m, 2x for 1h). Set whenever the request has fewer
+ * (writes cost 1.25x). Set whenever the request has fewer
  * than four explicit cache markers, so callers with 1–3 explicit breakpoints
  * (e.g. a shared system prompt) still get automatic sliding-tail caching
  * without exceeding Anthropic's four-slot limit.
  */
-export function anthropicRoute(
-	apiKey: string,
-	options: AnthropicRouteOptions = {}
-): LlmRoute {
+export function anthropicRoute(apiKey: string): LlmRoute {
 	// Pinned: the SDK otherwise honours ANTHROPIC_BASE_URL, which a developer's
 	// shell may point at a local gateway.
 	const provider = createAnthropic({
 		apiKey,
 		baseURL: 'https://api.anthropic.com/v1'
 	})
-	const automaticControl =
-		options.cacheTtl === '1h'
-			? { type: 'ephemeral' as const, ttl: '1h' as const }
-			: { type: 'ephemeral' as const }
-
 	return {
 		model: (modelId) =>
 			wrapLanguageModel({
@@ -62,12 +45,7 @@ export function anthropicRoute(
 				middleware: {
 					specificationVersion: 'v4',
 					transformParams: async ({ params }) => {
-						const markers = inspectCacheMarkers(params.prompt, params.tools)
-						const cacheControl =
-							markers.hasFiveMin && automaticControl.ttl === '1h'
-								? { type: 'ephemeral' as const }
-								: automaticControl
-
+						const markers = countCacheMarkers(params.prompt, params.tools)
 						return {
 							// The 5.5 models have no sampling controls.
 							...(NO_SAMPLING_MODELS.has(modelId)
@@ -76,8 +54,8 @@ export function anthropicRoute(
 							providerOptions: {
 								...params.providerOptions,
 								anthropic: {
-									...(markers.count < ANTHROPIC_MAX_BREAKPOINTS && {
-										cacheControl
+									...(markers < ANTHROPIC_MAX_BREAKPOINTS && {
+										cacheControl: { type: 'ephemeral' }
 									}),
 									...params.providerOptions?.anthropic
 								}
@@ -90,25 +68,14 @@ export function anthropicRoute(
 	}
 }
 
-/** Counts explicit Anthropic cache breakpoints and checks whether any use the shorter 5m TTL. */
-function inspectCacheMarkers(
+/** Counts explicit Anthropic cache breakpoints. */
+function countCacheMarkers(
 	prompt: LanguageModelV4Prompt,
 	tools?: LanguageModelV4CallOptions['tools']
-): { readonly count: number; readonly hasFiveMin: boolean } {
+) {
 	let count = 0
-	let hasFiveMin = false
-
 	const check = (options: SharedV4ProviderOptions | undefined) => {
-		const control = options?.anthropic?.cacheControl
-		if (control === undefined) return
-		count += 1
-		if (
-			typeof control === 'object' &&
-			control !== null &&
-			(control as { ttl?: unknown }).ttl !== '1h'
-		) {
-			hasFiveMin = true
-		}
+		if (options?.anthropic?.cacheControl !== undefined) count += 1
 	}
 
 	for (const tool of tools ?? []) {
@@ -122,7 +89,7 @@ function inspectCacheMarkers(
 			}
 		}
 	}
-	return { count, hasFiveMin }
+	return count
 }
 
 /**

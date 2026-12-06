@@ -21,23 +21,21 @@ import { must } from 'hanzio'
 import { TOOL_CALL_BUDGET_STOP_REASON } from '../protocol/index.js'
 import { findTurnPlan } from './types.js'
 
-export { TOOL_CALL_BUDGET_STOP_REASON }
-
 /** Sent on the last step, because a tool call on the last step ends the turn with an empty reply. */
 export const LAST_STEP_SIGNAL =
 	'This is your last step in this turn. Answer the user now with what you have found, and do not call a tool.'
 
+const TOOL_CALLS_PER_STEP = 3
+
 /**
  * Stops the run before any model call when one user turn has made more than
- * `toolCallsPerStep` times its step budget of tool calls, counted from the
+ * `TOOL_CALLS_PER_STEP` times its step budget of tool calls, counted from the
  * trailing assistant message the request carries: a client that answers tool
  * calls resubmits once per round trip, and this is the backstop for one that
  * never stops. The app receives a `data-tripwire` part with the reason.
  */
 export class ToolCallBudgetStop implements Processor<'tool-call-budget'> {
 	readonly id = 'tool-call-budget'
-
-	constructor(readonly toolCallsPerStep = 3) {}
 
 	processInput({
 		messageList,
@@ -47,7 +45,7 @@ export class ToolCallBudgetStop implements Processor<'tool-call-budget'> {
 		const plan = requestContext && findTurnPlan(requestContext)
 		const toolCalls = toolCallsInTurn(messageList.get.input.db())
 
-		if (plan && toolCalls > plan.maxSteps * this.toolCallsPerStep) {
+		if (plan && toolCalls > plan.maxSteps * TOOL_CALLS_PER_STEP) {
 			abort(TOOL_CALL_BUDGET_STOP_REASON)
 		}
 

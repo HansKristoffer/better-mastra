@@ -13,8 +13,6 @@ import type { UIMessageChunk } from 'ai'
 import type { TurnOutcome } from '../protocol/index.js'
 import type { TurnStreamEnding } from './stream.js'
 
-export type { TurnOutcome }
-
 export interface TurnSummary {
 	readonly outcome: TurnOutcome
 	/** Model calls, a retried call included. */
@@ -48,15 +46,13 @@ export interface TurnObserver {
 	answerToFollow(): string | undefined
 }
 
-export function createTurnObserver(
-	handlers: {
-		/** Milliseconds since the turn started. */
-		readonly elapsedMs?: () => number
-		readonly onFirstText?: (elapsedMs: number) => void
-		readonly onToolSettled?: (event: ToolSettledEvent) => void
-	} = {}
-): TurnObserver {
-	const elapsedMs = handlers.elapsedMs ?? (() => 0)
+export function createTurnObserver(handlers: {
+	/** Milliseconds since the turn started. */
+	readonly elapsedMs: () => number
+	readonly onFirstText: (elapsedMs: number) => void
+	readonly onToolSettled: (event: ToolSettledEvent) => void
+}): TurnObserver {
+	const { elapsedMs } = handlers
 	const names = new Map<string, string>()
 	const startedAt = new Map<string, number>()
 	const waiting = new Set<string>()
@@ -73,7 +69,7 @@ export function createTurnObserver(
 	const settle = (toolCallId: string, outcome: ToolSettledEvent['outcome']) => {
 		waiting.delete(toolCallId)
 		const started = startedAt.get(toolCallId)
-		handlers.onToolSettled?.({
+		handlers.onToolSettled({
 			toolName: names.get(toolCallId) ?? 'unknown',
 			toolCallId,
 			outcome,
@@ -114,7 +110,7 @@ export function createTurnObserver(
 				case 'text-delta':
 					if (timeToFirstTextMs === undefined && chunk.delta.length > 0) {
 						timeToFirstTextMs = elapsedMs()
-						handlers.onFirstText?.(timeToFirstTextMs)
+						handlers.onFirstText(timeToFirstTextMs)
 					}
 					text += chunk.delta
 					return

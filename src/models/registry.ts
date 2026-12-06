@@ -3,15 +3,7 @@ import type { MastraLanguageModel } from '@mastra/core/agent'
 import { wrapLanguageModel } from 'ai'
 import { must } from 'hanzio'
 import type { LlmEffort } from './effort.js'
-import {
-	BUILT_IN_ROUTES,
-	type BuiltInRoute,
-	parseModelId as parseIdOf
-} from './modelId.js'
-import {
-	defaultOpenRouterRouting,
-	type OpenRouterRouting
-} from './openrouter.js'
+import { type BuiltInRoute, parseModelId as parseIdOf } from './modelId.js'
 import {
 	ESTIMATED_MODEL_PRICING,
 	estimateModelCostUsd,
@@ -26,8 +18,6 @@ import {
 	type LlmRoute,
 	silentLogger
 } from './route.js'
-
-export { BUILT_IN_ROUTES, type BuiltInRoute }
 
 /** API keys per route. A route without a key is not loaded, nor is its SDK. */
 export type LlmKeys = {
@@ -45,8 +35,6 @@ export type LlmRegistryOptions = {
 	routes?: Record<string, LlmRoute>
 	/** Prices for routes that report no cost. Defaults to `ESTIMATED_MODEL_PRICING`. */
 	pricing?: ModelPricing
-	/** OpenRouter upstream routing. Defaults to `defaultOpenRouterRouting`. */
-	openRouterRouting?: OpenRouterRouting
 	/**
 	 * The route for an id without a route prefix. Defaults to Vertex EU for a
 	 * bare Gemini id and OpenRouter for `vendor/model`.
@@ -72,11 +60,7 @@ export type ResolvedLlm = {
 export type LlmRegistry = Awaited<ReturnType<typeof createLlmRegistry>>
 
 /** Loads a route's SDK only when its key is set, so missing optional peers never break startup. */
-async function loadBuiltInRoutes(
-	keys: LlmKeys,
-	openRouterRouting: OpenRouterRouting,
-	logger: Logger
-) {
+async function loadBuiltInRoutes(keys: LlmKeys, logger: Logger) {
 	const load = async (sdk: string, build: () => Promise<LlmRoute>) => {
 		try {
 			return await build()
@@ -92,7 +76,6 @@ async function loadBuiltInRoutes(
 		routes.openrouter = await load('@openrouter/ai-sdk-provider', async () =>
 			(await import('./providers/openrouter.js')).openRouterRoute({
 				apiKey: openrouter,
-				routing: openRouterRouting,
 				logger
 			})
 		)
@@ -130,11 +113,7 @@ export async function createLlmRegistry(options: LlmRegistryOptions) {
 	const logger = options.logger ?? silentLogger
 	const pricing = options.pricing ?? ESTIMATED_MODEL_PRICING
 	const routes: Record<string, LlmRoute> = {
-		...(await loadBuiltInRoutes(
-			options.keys,
-			options.openRouterRouting ?? defaultOpenRouterRouting,
-			logger
-		)),
+		...(await loadBuiltInRoutes(options.keys, logger)),
 		...options.routes
 	}
 	const parseOptions = {

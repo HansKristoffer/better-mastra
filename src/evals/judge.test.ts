@@ -5,6 +5,7 @@ import {
 } from '@mastra/evals/scorers/utils'
 import { simulateReadableStream } from 'ai'
 import { MockLanguageModelV4 } from 'ai/test'
+import { textReply } from '../turn/turnFixtures.test.js'
 import type { EvalCase, EvalTrace } from './case.js'
 import { defineEvalConfig } from './config.js'
 import {
@@ -39,19 +40,7 @@ function judgeModel(output: unknown) {
 		doStream: async (options) => {
 			prompts.push(JSON.stringify(options.prompt))
 			return {
-				stream: simulateReadableStream({
-					chunks: [
-						{ type: 'stream-start', warnings: [] },
-						{ type: 'text-start', id: 't' },
-						{ type: 'text-delta', id: 't', delta: text },
-						{ type: 'text-end', id: 't' },
-						{
-							type: 'finish',
-							finishReason: { unified: 'stop', raw: 'stop' },
-							usage: USAGE
-						}
-					]
-				})
+				stream: simulateReadableStream({ chunks: textReply(text) })
 			}
 		}
 	})

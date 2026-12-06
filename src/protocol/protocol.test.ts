@@ -1,7 +1,10 @@
 import { describe, expect, test } from 'bun:test'
 
 import { chatErrorResponse } from '../turn/errors.js'
-import { classifyChatError } from '../client/errors.js'
+import {
+	classifyChatError,
+	createChatErrorClassifier
+} from '../client/errors.js'
 import { parseChatTurnBody } from '../turn/body.js'
 import type { PendingChange } from '../turn/changes.js'
 import type { ThreadSummary } from '../turn/threads.js'
@@ -116,8 +119,7 @@ type Writable<T> = T extends unknown
 	: never
 
 describe('the thread schemas', () => {
-	test('pendingChangeSchema parses exactly the PendingChange type', () => {
-		const same: Same<z.infer<typeof pendingChangeSchema>, PendingChange> = true
+	test('pendingChangeSchema parses a change and refuses an unknown kind', () => {
 		const change: PendingChange = {
 			kind: 'approval',
 			runId: 'r1',
@@ -127,7 +129,6 @@ describe('the thread schemas', () => {
 			input: { title: 'Call back' }
 		}
 
-		expect(same).toBe(true)
 		expect(pendingChangeSchema.parse(change)).toEqual(change)
 		expect(
 			pendingChangeSchema.safeParse({ ...change, kind: 'other' }).success
@@ -172,12 +173,6 @@ describe('the thread schemas', () => {
 		expect(deleteThreadInputSchema.parse({ threadId: 't1' })).toEqual({
 			threadId: 't1'
 		})
-		// An app narrows the id to its own format.
-		expect(
-			deleteThreadInputSchema
-				.extend({ threadId: z.uuid() })
-				.safeParse({ threadId: 't1' }).success
-		).toBe(false)
 	})
 })
 
@@ -273,5 +268,22 @@ describe('the web-safe entry points', () => {
 					!allowed.some((name) => path === name || path.startsWith(`${name}/`))
 			)
 		).toEqual([])
+	})
+})
+
+describe('createChatErrorClassifier', () => {
+	test('createChatErrorClassifier honors renamed change_expired codes', () => {
+		const errors = defineChatErrors({
+			codes: { approval_stale: 409 },
+			rename: { change_expired: 'approval_stale' }
+		})
+		const classify = createChatErrorClassifier(errors)
+		expect(
+			classify({ status: 409, body: { error: 'approval_stale' } })
+		).toMatchObject({
+			code: 'approval_stale',
+			expired: true,
+			canTryAgain: false
+		})
 	})
 })

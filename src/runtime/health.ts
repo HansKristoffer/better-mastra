@@ -1,6 +1,6 @@
 import { isOneOf } from 'hanzio'
 
-import { type Logger, silentLogger } from '../models/route.js'
+import { errorAttributes, type Logger, silentLogger } from '../models/route.js'
 
 /** `up`/`down` for a pinged dependency, `configured`/`not_configured` for one checked by its key. */
 export type DependencyStatus = 'up' | 'down' | 'configured' | 'not_configured'
@@ -53,16 +53,15 @@ export async function checkHealth(input: {
 					await check.ping()
 					return { dependency, required, status: 'up' }
 				} catch (error) {
-					const { code, name, message } = (error ?? {}) as {
+					const { code, name } = (error ?? {}) as {
 						code?: unknown
 						name?: unknown
-						message?: unknown
 					}
 					const detail = String(code ?? name ?? 'Error')
 					logger.warn('A dependency is down', {
 						dependency,
 						code: detail,
-						error_message: String(message)
+						...errorAttributes(error)
 					})
 					return { dependency, required, status: 'down', detail }
 				}

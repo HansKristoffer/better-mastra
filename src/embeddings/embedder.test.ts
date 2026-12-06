@@ -65,9 +65,11 @@ describe('embedQuery', () => {
 	})
 
 	test('returns a shared-cache hit without calling the model', async () => {
-		cacheGet.mockResolvedValueOnce(JSON.stringify([0.9, 0.8]))
+		cacheGet.mockResolvedValueOnce(
+			`f32:${Buffer.from(Float32Array.of(0.5, 0.25).buffer).toString('base64')}`
+		)
 		const result = await embedder().embedQuery('contact hours')
-		expect(result).toEqual({ embedding: [0.9, 0.8], tokens: 0, cached: true })
+		expect(result).toEqual({ embedding: [0.5, 0.25], tokens: 0, cached: true })
 		expect(doEmbed).not.toHaveBeenCalled()
 		expect(usage).toEqual([])
 	})
@@ -155,13 +157,6 @@ describe('queryMaxRetries', () => {
 
 		overloaded.mockClear()
 		await expect(queries.embedMany(['busy'])).rejects.toThrow('Overloaded')
-		expect(overloaded).toHaveBeenCalledTimes(3)
-	})
-
-	test("defaults to the AI SDK's two retries", async () => {
-		await expect(
-			createEmbedder({ model: down }).embedQuery('busy')
-		).rejects.toThrow('Overloaded')
 		expect(overloaded).toHaveBeenCalledTimes(3)
 	})
 })

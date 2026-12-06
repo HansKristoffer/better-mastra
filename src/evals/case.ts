@@ -24,7 +24,6 @@ export type EvalCase<
 	 */
 	turns: readonly (string | { text: string; page: Page })[]
 	expect: EvalExpectation
-	tags?: readonly string[]
 }
 
 /** Tool names are matched after the checks' `toolName` normalizer. */
@@ -86,6 +85,24 @@ export type EvalTurn = {
 	cacheWriteTokens: number
 	outputTokens: number
 	costUsd: number | null
+}
+
+export function emptyTurn(userText: string): EvalTurn {
+	return {
+		userText,
+		replyText: '',
+		toolCalls: [],
+		heldForApproval: [],
+		error: null,
+		firstTextMs: null,
+		durationMs: 0,
+		steps: 0,
+		inputTokens: 0,
+		cacheReadTokens: 0,
+		cacheWriteTokens: 0,
+		outputTokens: 0,
+		costUsd: 0
+	}
 }
 
 export type EvalTrace = {

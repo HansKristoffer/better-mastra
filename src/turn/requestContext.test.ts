@@ -1,9 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import {
-	MASTRA_RESOURCE_ID_KEY,
-	MASTRA_THREAD_ID_KEY,
-	RequestContext
-} from '@mastra/core/request-context'
+import { RequestContext } from '@mastra/core/request-context'
 import { z } from 'zod'
 
 import {
@@ -39,23 +35,16 @@ describe('defineRequestContextHolder', () => {
 })
 
 describe('defineRequestContext', () => {
-	test('should parse the values and pin the run to its thread', () => {
+	test('should parse the values', () => {
 		const context = defineRequestContext(
 			z.object({ userId: z.string(), locale: z.enum(['da', 'en']) })
 		)
 
-		const requestContext = context.create(
-			{ userId: 'user-1', locale: 'da' },
-			{ threadId: 'thread-1', resourceId: 'resource-1' }
-		)
+		const requestContext = context.create({ userId: 'user-1', locale: 'da' })
 
 		expect(context.read(requestContext)).toEqual({
 			userId: 'user-1',
 			locale: 'da'
 		})
-		expect(requestContext.get(MASTRA_THREAD_ID_KEY as never)).toBe('thread-1')
-		expect(requestContext.get(MASTRA_RESOURCE_ID_KEY as never)).toBe(
-			'resource-1'
-		)
 	})
 })

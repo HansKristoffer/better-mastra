@@ -89,7 +89,7 @@ export function withRelayedTools<Caller>(
 		let knownOwner: McpRelay<Caller> | undefined
 
 		for (const relay of relays) {
-			const owns = relay.ownsTool?.(name)
+			const owns = relay.ownsTool(name)
 			if (owns === true) {
 				knownOwner = relay
 				break

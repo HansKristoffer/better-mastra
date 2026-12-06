@@ -26,19 +26,10 @@ export interface IssueSonioxTemporaryKeyOptions {
 	readonly region?: SonioxRegion
 	/** The real-time model the client names in its start request. */
 	readonly model?: string
-	/** How long the client has to connect. */
-	readonly expiresInSeconds?: number
-	/** The longest one dictation may last. */
-	readonly maxSessionDurationSeconds?: number
 	/** Attributes the usage in Soniox's usage logs, e.g. a tenant id. Avoid personal data. */
 	readonly clientReferenceId?: string
 	/** Called after Soniox issued the key and before it is returned; a throw keeps the key from the client, so an unrecorded key is never used. */
 	readonly onUsage?: (usage: SonioxKeyUsage) => void | Promise<void>
-	readonly fetch?: typeof fetch
-	/** The user is waiting with the microphone button pressed. */
-	readonly timeoutMs?: number
-	/** Cancels the key request if the caller aborts before Soniox answers. */
-	readonly signal?: AbortSignal
 }
 
 /** Soniox answered with something other than an issued key. */
@@ -49,25 +40,14 @@ export class SonioxKeyError extends Error {
 	}
 }
 
-export const SONIOX_DEFAULT_MODEL = 'stt-rt-v6'
-
-const DEFAULT_EXPIRES_IN_SECONDS = 60
-const DEFAULT_MAX_SESSION_SECONDS = 600
-const DEFAULT_TIMEOUT_MS = 5_000
+const DEFAULT_MODEL = 'stt-rt-v6'
+/** How long the client has to connect. */
+const EXPIRES_IN_SECONDS = 60
+/** The longest one dictation may last. */
+const MAX_SESSION_SECONDS = 600
+/** The user is waiting with the microphone button pressed. */
+const TIMEOUT_MS = 5_000
 const ISSUED_STATUS = 201
-
-/** The region's REST and real-time hosts. */
-export function sonioxEndpoints(region: SonioxRegion = 'us'): {
-	readonly temporaryKeyUrl: string
-	readonly websocketUrl: string
-} {
-	const infix = region === 'us' ? '' : `.${region}`
-
-	return {
-		temporaryKeyUrl: `https://api${infix}.soniox.com/v1/auth/temporary-api-key`,
-		websocketUrl: `wss://stt-rt${infix}.soniox.com/transcribe-websocket`
-	}
-}
 
 /**
  * One single-use transcription key. A network failure or timeout throws as
@@ -77,31 +57,30 @@ export async function issueSonioxTemporaryKey(
 	options: IssueSonioxTemporaryKeyOptions
 ): Promise<Required<DictationKey>> {
 	const region = options.region ?? 'us'
-	const model = options.model ?? SONIOX_DEFAULT_MODEL
-	const { temporaryKeyUrl, websocketUrl } = sonioxEndpoints(region)
-	const timeout = AbortSignal.timeout(options.timeoutMs ?? DEFAULT_TIMEOUT_MS)
-	const signal = options.signal
-		? AbortSignal.any([options.signal, timeout])
-		: timeout
-	const response = await (options.fetch ?? fetch)(temporaryKeyUrl, {
-		method: 'POST',
-		headers: {
-			Authorization: `Bearer ${options.apiKey}`,
-			'Content-Type': 'application/json'
-		},
-		body: JSON.stringify({
-			usage_type: 'transcribe_websocket',
-			expires_in_seconds:
-				options.expiresInSeconds ?? DEFAULT_EXPIRES_IN_SECONDS,
-			single_use: true,
-			max_session_duration_seconds:
-				options.maxSessionDurationSeconds ?? DEFAULT_MAX_SESSION_SECONDS,
-			...(options.clientReferenceId === undefined
-				? {}
-				: { client_reference_id: options.clientReferenceId })
-		}),
-		signal
-	})
+	const model = options.model ?? DEFAULT_MODEL
+	// Each region has its own hosts; the US ones have no region infix.
+	const infix = region === 'us' ? '' : `.${region}`
+	const websocketUrl = `wss://stt-rt${infix}.soniox.com/transcribe-websocket`
+	const response = await fetch(
+		`https://api${infix}.soniox.com/v1/auth/temporary-api-key`,
+		{
+			method: 'POST',
+			headers: {
+				Authorization: `Bearer ${options.apiKey}`,
+				'Content-Type': 'application/json'
+			},
+			body: JSON.stringify({
+				usage_type: 'transcribe_websocket',
+				expires_in_seconds: EXPIRES_IN_SECONDS,
+				single_use: true,
+				max_session_duration_seconds: MAX_SESSION_SECONDS,
+				...(options.clientReferenceId === undefined
+					? {}
+					: { client_reference_id: options.clientReferenceId })
+			}),
+			signal: AbortSignal.timeout(TIMEOUT_MS)
+		}
+	)
 
 	let issued: { apiKey: string; expiresAt: string } | undefined
 	if (response.status === ISSUED_STATUS) {

@@ -208,80 +208,9 @@ describe('anthropicRoute', () => {
 			fetch.restore()
 		}
 	})
-
-	it('supports 1h automatic cache TTL and downgrades safely when an explicit marker uses 5m', async () => {
-		const { generateText } = await import('ai')
-		const { anthropicRoute } = await import('./providers/anthropic')
-		const { stubFetch } = await import('./stub-fetch.test')
-		const fetch = stubFetch(answer)
-		const model = anthropicRoute('test-key', { cacheTtl: '1h' }).model(
-			'claude-haiku-5-5'
-		)
-
-		try {
-			await generateText({ model, prompt: 'Hej' })
-			await generateText({
-				model,
-				messages: [
-					{
-						role: 'system',
-						content: 'Short TTL.',
-						providerOptions: {
-							anthropic: { cacheControl: { type: 'ephemeral' } }
-						}
-					},
-					{ role: 'user', content: 'Hej' }
-				],
-				allowSystemInMessages: true
-			})
-
-			const [oneHour, downgraded] = fetch.bodies()
-			expect(oneHour?.cache_control).toEqual({ type: 'ephemeral', ttl: '1h' })
-			expect(downgraded?.cache_control).toEqual({ type: 'ephemeral' })
-		} finally {
-			fetch.restore()
-		}
-	})
 })
 
-describe('openAiRoute prompt caching & openrouter-compat identity', () => {
-	it('forwards promptCacheKey and promptCacheRetention on openAiRoute', async () => {
-		const { generateText } = await import('ai')
-		const { openAiRoute } = await import('./providers/openai')
-		const { stubFetch } = await import('./stub-fetch.test')
-		const fetch = stubFetch(() =>
-			Response.json({
-				id: 'resp_1',
-				object: 'response',
-				created_at: 1,
-				model: 'gpt-5-mini',
-				output: [
-					{
-						id: 'msg_1',
-						type: 'message',
-						role: 'assistant',
-						status: 'completed',
-						content: [{ type: 'output_text', text: 'Hej', annotations: [] }]
-					}
-				],
-				usage: { input_tokens: 10, output_tokens: 1, total_tokens: 11 }
-			})
-		)
-		const model = openAiRoute('test-key', {
-			promptCacheKey: 'hellu-buddy',
-			promptCacheRetention: '24h'
-		}).model('gpt-5-mini')
-
-		try {
-			await generateText({ model, prompt: 'Hej' })
-			const [body] = fetch.bodies()
-			expect(body?.prompt_cache_key).toBe('hellu-buddy')
-			expect(body?.prompt_cache_retention).toBe('24h')
-		} finally {
-			fetch.restore()
-		}
-	})
-
+describe('stripReasoningFromPrompt', () => {
 	it('stripReasoningFromPrompt preserves identity of untouched assistant messages', async () => {
 		const { stripReasoningFromPrompt } = await import('./openrouter-compat')
 		const untouched = {

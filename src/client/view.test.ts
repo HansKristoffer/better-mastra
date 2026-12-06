@@ -1,28 +1,11 @@
 import { describe, expect, test } from 'bun:test'
-import {
-	APICallError,
-	createUIMessageStreamResponse,
-	type UIMessage,
-	type UIMessageChunk
-} from 'ai'
-import { typedSwitch } from 'hanzio'
+import { APICallError, type UIMessage, type UIMessageChunk } from 'ai'
 
-import { TOOL_CALL_BUDGET_STOP_REASON } from '../protocol/index.js'
-
+import { chunkResponse, settled, userTurn } from './clientFixtures.test'
 import type { PendingChange } from './pending'
-import { type ChatSession, createChatSession } from './session'
-import type { ChatTurnFailure, ChatTurnState, ChatUserTurn } from './turn'
-import { readTurnView, type TurnProblem } from './view'
-
-const userTurn = (queued?: string): ChatUserTurn => ({
-	queued,
-	retried: false,
-	followUps: 0,
-	answering: [],
-	resumedRunIds: [],
-	resume: undefined,
-	watching: false
-})
+import { createChatSession } from './session'
+import type { ChatTurnFailure, ChatTurnState } from './turn'
+import { readTurnView } from './view'
 
 const user: UIMessage = {
 	id: 'u1',
@@ -287,14 +270,7 @@ describe('readTurnView', () => {
 					bodies.push(String(init?.body))
 					const chunks = replies.shift() ?? []
 
-					return createUIMessageStreamResponse({
-						stream: new ReadableStream({
-							start(controller) {
-								for (const chunk of chunks) controller.enqueue(chunk)
-								controller.close()
-							}
-						})
-					})
+					return chunkResponse(chunks)
 				}
 			}
 		})
@@ -303,65 +279,20 @@ describe('readTurnView', () => {
 				.pendingApproval?.approvalId
 
 		session.send('Slet begge')
-		await settled(session, 'waiting')
+		await settled(session, ['waiting'])
 		expect(shown()).toBe('run-1::call-1')
 
 		session.answerApproval({ approvalId: 'run-1::call-1', approved: true })
-		await tick()
+		await new Promise((resolve) => setTimeout(resolve, 1))
 
 		// The turn waits for both until the step's answers go out.
 		expect(bodies).toHaveLength(1)
 		expect(shown()).toBe('run-1::call-2')
 
 		session.answerApproval({ approvalId: 'run-1::call-2', approved: false })
-		await settled(session, 'idle')
+		await settled(session, ['idle'])
 
 		expect(bodies).toHaveLength(2)
 		expect(shown()).toBeUndefined()
 	})
-
-	test('maps every problem to a sentence with one switch', () => {
-		const sentence = (problem: TurnProblem) =>
-			typedSwitch(problem, 'kind', {
-				'connection-lost': () => 'network',
-				'follow-up-budget-exhausted': () => 'stopped',
-				truncated: () => 'cut off',
-				'server-error': ({ message }) => message ?? 'wrong',
-				refused: ({ code }) => `refused:${code}`,
-				stopped: ({ reason }) =>
-					reason === TOOL_CALL_BUDGET_STOP_REASON ? 'stopped' : 'wrong'
-			})
-
-		expect(
-			sentence({ kind: 'stopped', reason: 'tool_call_budget', canRetry: false })
-		).toBe('stopped')
-		expect(
-			sentence({
-				kind: 'refused',
-				code: 'usage_limited',
-				retryAfterSeconds: undefined,
-				canRetry: false
-			})
-		).toBe('refused:usage_limited')
-	})
 })
-
-const tick = () => new Promise((resolve) => setTimeout(resolve, 1))
-
-async function settled(session: ChatSession, kind: string) {
-	for (let attempt = 0; attempt < 200; attempt += 1) {
-		await tick()
-
-		const { status } = session.chat.getSnapshot()
-
-		if (
-			session.getSnapshot().turn.kind === kind &&
-			status !== 'submitted' &&
-			status !== 'streaming'
-		) {
-			return
-		}
-	}
-
-	throw new Error(`Turn did not reach ${kind}`)
-}

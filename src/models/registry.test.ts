@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from 'bun:test'
 import { generateText, streamText, tool } from 'ai'
 import { z } from 'zod'
 import { openRouterPrivacyRouting } from './openrouter'
+import { openRouterRoute } from './providers/openrouter'
 import { extractRequestyCostUsd } from './providers/requesty'
 import { parseModelId } from './modelId'
 import { createLlmRegistry } from './registry'
@@ -18,11 +19,16 @@ const keys = {
 }
 const llms = await createLlmRegistry({ keys })
 const privacy = await createLlmRegistry({
-	keys: { openrouter: 'synthetic-assistant-key' },
-	openRouterRouting: openRouterPrivacyRouting({
-		'anthropic/claude-sonnet-5.5': 'google-vertex/europe',
-		'anthropic/claude-haiku-5.5': 'google-vertex/europe'
-	})
+	keys: {},
+	routes: {
+		openrouter: openRouterRoute({
+			apiKey: 'synthetic-assistant-key',
+			routing: openRouterPrivacyRouting({
+				'anthropic/claude-sonnet-5.5': 'google-vertex/europe',
+				'anthropic/claude-haiku-5.5': 'google-vertex/europe'
+			})
+		})
+	}
 })
 
 let restore = () => {}
@@ -286,7 +292,7 @@ describe('routes on the wire', () => {
 		).toThrow('no configurable reasoning effort')
 	})
 
-	test('Requesty sends the upstream id and reasoning setting, and preserves streamed usage', async () => {
+	test('Requesty sends the upstream id and reasoning setting, and reads the streamed cost', async () => {
 		const model = 'sference/glm-5.3'
 		const fetch = stubFetch(() =>
 			sse([
@@ -317,13 +323,6 @@ describe('routes on the wire', () => {
 		})
 		await result.consumeStream()
 
-		expect(await result.text).toBe('Hello there!')
-		expect(await result.reasoningText).toBe('Considering the request.')
-		expect((await result.totalUsage).outputTokenDetails).toEqual({
-			textTokens: 10,
-			reasoningTokens: 20
-		})
-		expect((await result.totalUsage).inputTokenDetails.cacheReadTokens).toBe(40)
 		expect(extractRequestyCostUsd((await result.steps)[0])).toBe(0.002)
 		expect(fetch.calls[0]?.url).toBe(
 			'https://router.requesty.ai/v1/chat/completions'

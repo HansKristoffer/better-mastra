@@ -2,13 +2,8 @@ import { describe, expect, test } from 'bun:test'
 import { PostgresStore, PostgresStoreVNext } from '@mastra/pg'
 import { Pool } from 'pg'
 import { libsqlStorage } from '../libsql/index'
-import { pgStorage } from '../pg/index'
-import {
-	initWithRetry,
-	isConcurrentDdlError,
-	libsqlStorage as libsqlStorageAsync,
-	pgStorage as pgStorageAsync
-} from './storage'
+import { pgStorage } from './index'
+import { initWithRetry, isConcurrentDdlError } from './storage'
 
 const CONNECTION = 'postgresql://user:secret@db.test.invalid:5432/app'
 
@@ -85,17 +80,6 @@ describe('pgStorage', () => {
 		},
 		30_000
 	)
-})
-
-describe('root async presets', () => {
-	test('still resolve to the same stores', async () => {
-		const pg = await pgStorageAsync({ connectionString: CONNECTION })
-		expect((pg.store as unknown as PgInternals).schema).toBe('mastra')
-		await pg.close()
-		const libsql = await libsqlStorageAsync('file::memory:')
-		await libsql.init()
-		await libsql.close()
-	})
 })
 
 describe('libsqlStorage', () => {

@@ -5,10 +5,10 @@ import {
 	initWithRetry,
 	type MastraStorage,
 	type PgStorageOptions
-} from '../runtime/storage.js'
-import { asMastraStorage } from '../runtime/type-bridge.js'
+} from './storage.js'
+import { asMastraStorage } from './type-bridge.js'
 
-export type { MastraStorage, PgStorageOptions } from '../runtime/storage.js'
+export type { MastraStorage, PgStorageOptions } from './storage.js'
 
 /**
  * What `pgStorage` returns: `MastraStorage`, and the same store typed as
@@ -75,9 +75,6 @@ export function pgStorage(
 			keepAliveInitialDelayMillis: KEEP_ALIVE_INITIAL_DELAY_MS,
 			connectionTimeoutMillis:
 				options.connectionTimeoutMillis ?? DEFAULT_CONNECTION_TIMEOUT_MS,
-			...(options.statementTimeoutMs !== undefined
-				? { statement_timeout: options.statementTimeoutMs }
-				: {}),
 			...(options.ssl !== undefined ? { ssl: options.ssl } : {})
 		})
 		pool.on('error', (error) => {

@@ -1,7 +1,12 @@
 import { describe, expect, test } from 'bun:test'
 import type { UIMessage } from 'ai'
 
-import { defineChatErrors } from '../protocol/index.js'
+import {
+	ANSWER_COMPLETE_PART,
+	defineChatErrors,
+	REPLY_SUGGESTIONS_PART,
+	USER_MESSAGE_PART
+} from '../protocol/index.js'
 import { createResumableStreams } from '../resumable/index.js'
 import { asStepModel } from './agent.js'
 import {
@@ -9,11 +14,7 @@ import {
 	type PendingChange,
 	withoutStaleAnswers
 } from './changes.js'
-import {
-	ANSWER_COMPLETE_PART,
-	REPLY_SUGGESTIONS_PART
-} from './replySuggestions.js'
-import { TURN_ERROR_SENTENCE, USER_MESSAGE_PART } from './stream.js'
+import { TURN_ERROR_SENTENCE } from './stream.js'
 import {
 	ASK_TOOL,
 	createHarness,
@@ -234,25 +235,17 @@ describe('runChatTurn', () => {
 
 	test('should send each stable instruction block as its own system message, the last two with a cache marker', async () => {
 		// Given a plan with three stable blocks, an empty one and a per-request part
-		const harness = createHarness()
-		const prepare = harness.deps.prepare
-		harness.deps.prepare = async (input) => {
-			const prepared = await prepare(input)
-
-			return {
-				...prepared,
-				plan: {
-					...prepared.plan,
-					instructions: [
-						'Rules for everyone.',
-						'',
-						'This tenant.',
-						'This workspace.'
-					],
-					perRequestInstructions: 'This thread.'
-				}
+		const harness = createHarness({
+			plan: {
+				instructions: [
+					'Rules for everyone.',
+					'',
+					'This tenant.',
+					'This workspace.'
+				],
+				perRequestInstructions: 'This thread.'
 			}
-		}
+		})
 
 		// When the user asks
 		await readTurn(await harness.run({ messages: [userMessage('Mad?')] }))
@@ -277,25 +270,18 @@ describe('runChatTurn', () => {
 
 	test('should run a step on the model a processor swaps in, with the conversation cache markers', async () => {
 		// Given a per-turn processor that replaces the step's model
-		const harness = createHarness({ replies: [textReply('From the plan.')] })
 		const candidate = createScriptedModel([textReply('From the candidate.')])
-		const prepare = harness.deps.prepare
-		harness.deps.prepare = async (input) => {
-			const prepared = await prepare(input)
-
-			return {
-				...prepared,
-				plan: {
-					...prepared.plan,
-					inputProcessors: [
-						{
-							id: 'candidate-model',
-							processInputStep: async () => ({ model: asStepModel(candidate) })
-						}
-					]
-				}
+		const harness = createHarness({
+			replies: [textReply('From the plan.')],
+			plan: {
+				inputProcessors: [
+					{
+						id: 'candidate-model',
+						processInputStep: async () => ({ model: asStepModel(candidate) })
+					}
+				]
 			}
-		}
+		})
 
 		// When the user asks
 		const { message } = await readTurn(
@@ -324,36 +310,27 @@ describe('runChatTurn', () => {
 					...rest
 				]
 			],
+			plan: {
+				outputProcessors: [
+					{
+						id: 'plain-dashes',
+						processOutputStream: async ({ part }) =>
+							part.type === 'text-delta'
+								? {
+										...part,
+										payload: {
+											...part.payload,
+											text: part.payload.text.replace(/[\u2013\u2014]/g, '-')
+										}
+									}
+								: part
+					}
+				]
+			},
 			overrides: {
 				sinks: { turnFinished: (event) => finished.push(event.answerText) }
 			}
 		})
-		const prepare = harness.deps.prepare
-		harness.deps.prepare = async (input) => {
-			const prepared = await prepare(input)
-
-			return {
-				...prepared,
-				plan: {
-					...prepared.plan,
-					outputProcessors: [
-						{
-							id: 'plain-dashes',
-							processOutputStream: async ({ part }) =>
-								part.type === 'text-delta'
-									? {
-											...part,
-											payload: {
-												...part.payload,
-												text: part.payload.text.replace(/[\u2013\u2014]/g, '-')
-											}
-										}
-									: part
-						}
-					]
-				}
-			}
-		}
 
 		// When the user asks, on a server that keeps the turn resumable
 		const resumable = createResumableStreams({})
@@ -451,25 +428,6 @@ describe('runChatTurn', () => {
 			transient: true
 		})
 		expect(chunks.at(-1)?.type).toBe(REPLY_SUGGESTIONS_PART)
-	})
-
-	test('should hold the finish until the reply suggestions are in when asked to', async () => {
-		const harness = createHarness({
-			suggestions: [textReply('{"suggestions":["Og i september?"]}')],
-			overrides: {
-				replySuggestions: { agentId: 'chat-suggestions', holdFinish: true }
-			}
-		})
-
-		const { chunks } = await readTurn(
-			await harness.run({ messages: [userMessage('Mad?')] })
-		)
-
-		const types = chunks.map((chunk) => chunk.type)
-		expect(types.indexOf(ANSWER_COMPLETE_PART)).toBeLessThan(
-			types.indexOf(REPLY_SUGGESTIONS_PART)
-		)
-		expect(chunks.at(-1)?.type).toBe('finish')
 	})
 
 	test("should answer its own refusals under the app's codes", async () => {
@@ -775,62 +733,40 @@ describe('runChatTurn', () => {
 		})
 	})
 
-	test('should report a stopped turn when the signal aborts', async () => {
-		// Given a slow model
-		const harness = createHarness({
-			replies: [
-				async () => {
-					await new Promise((resolve) => setTimeout(resolve, 50))
-					return {
-						stream: new ReadableStream({
-							start: (controller) => controller.close()
-						})
+	test.each([
+		['the user stops it', undefined, 'stopped'],
+		['the server ends it at shutdown', 'shutdown', 'interrupted']
+	] as const)(
+		'should close the turn and give the lock back when %s',
+		async (_name, reason, outcome) => {
+			// Given a slow model
+			const harness = createHarness({
+				replies: [
+					async () => {
+						await new Promise((resolve) => setTimeout(resolve, 50))
+						return {
+							stream: new ReadableStream({
+								start: (controller) => controller.close()
+							})
+						}
 					}
-				}
-			]
-		})
-		const abort = new AbortController()
+				]
+			})
+			const abort = new AbortController()
 
-		// When the user stops the turn
-		const result = await harness.run(
-			{ messages: [userMessage('Mad?')] },
-			{ signal: abort.signal }
-		)
-		abort.abort()
-		await readTurn(result)
+			// When the turn's signal aborts with the reason
+			const result = await harness.run(
+				{ messages: [userMessage('Mad?')] },
+				{ signal: abort.signal }
+			)
+			abort.abort(reason)
+			await readTurn(result)
 
-		// Then the turn closes as stopped and gives the lock back
-		expect(harness.finished[0]?.outcome).toBe('stopped')
-		expect(harness.held.size).toBe(0)
-	})
-
-	test('should report a turn the server ended as interrupted, not stopped', async () => {
-		// Given a slow model
-		const harness = createHarness({
-			replies: [
-				async () => {
-					await new Promise((resolve) => setTimeout(resolve, 50))
-					return {
-						stream: new ReadableStream({
-							start: (controller) => controller.close()
-						})
-					}
-				}
-			]
-		})
-		const abort = new AbortController()
-
-		// When the resumable registry ends it at shutdown
-		const result = await harness.run(
-			{ messages: [userMessage('Mad?')] },
-			{ signal: abort.signal }
-		)
-		abort.abort('shutdown')
-		await readTurn(result)
-
-		// Then it is not counted as the user's stop
-		expect(harness.finished[0]?.outcome).toBe('interrupted')
-	})
+			// Then only the user's own stop counts as stopped
+			expect(harness.finished[0]?.outcome).toBe(outcome)
+			expect(harness.held.size).toBe(0)
+		}
+	)
 
 	test('should put the usage the run reported on the finished turn', async () => {
 		// Given a turn that also records its usage event
@@ -860,31 +796,6 @@ describe('runChatTurn', () => {
 		} as never)
 		expect(harness.finished[0]?.usage?.totalUsage?.inputTokens).toBeNumber()
 		expect(harness.finished[0]?.usage?.tokens?.inputTokens).toBeNumber()
-	})
-
-	test('should not read suspended runs for a thread that does not exist yet', async () => {
-		// Given an agent whose suspended-run reads are counted
-		const harness = createHarness({
-			replies: [textReply('Hej!'), textReply('Igen!')]
-		})
-		const agent = harness.mastra.getAgentById('chat')
-		const listSuspendedRuns = agent.listSuspendedRuns.bind(agent)
-		let reads = 0
-		agent.listSuspendedRuns = ((
-			...args: Parameters<typeof listSuspendedRuns>
-		) => {
-			reads += 1
-			return listSuspendedRuns(...args)
-		}) as typeof agent.listSuspendedRuns
-
-		// When the first turn runs, then a second one on the stored thread
-		await readTurn(await harness.run({ messages: [userMessage('Hej')] }))
-		const firstTurnReads = reads
-		await readTurn(await harness.run({ messages: [userMessage('Igen')] }))
-
-		// Then only the second turn read them
-		expect(firstTurnReads).toBe(0)
-		expect(reads).toBeGreaterThan(0)
 	})
 
 	test("should hand prepare the cleaned messages and stream the user's message right after the start", async () => {
@@ -1247,56 +1158,17 @@ describe('runChatTurn timings', () => {
 					}
 				],
 				textReply('Both read.')
-			]
-		})
-		const basePrepare = harness.deps.prepare
-		harness.deps.prepare = async (input) => {
-			const result = await basePrepare(input)
-			return {
-				...result,
-				plan: {
-					...result.plan,
-					tools: {
-						read_a: slowRead('read_a'),
-						read_b: slowRead('read_b'),
-						dangerous_write: approvalWrite
-					}
+			],
+			plan: {
+				tools: {
+					read_a: slowRead('read_a'),
+					read_b: slowRead('read_b'),
+					dangerous_write: approvalWrite
 				}
 			}
-		}
+		})
 
 		await readTurn(await harness.run({ messages: [userMessage('Read both')] }))
 		expect(peak).toBe(2)
-	})
-
-	test('should apply 1h cacheTtl to instructions while keeping 5m conversation tail when configured', async () => {
-		const harness = createHarness({ replies: [textReply('Hej!')] })
-		const basePrepare = harness.deps.prepare
-		harness.deps.prepare = async (input) => {
-			const result = await basePrepare(input)
-			return {
-				...result,
-				plan: {
-					...result.plan,
-					cacheTtl: { instructions: '1h', conversation: '5m' }
-				}
-			}
-		}
-
-		await readTurn(await harness.run({ messages: [userMessage('Hej')] }))
-
-		const prompt = harness.model.doStreamCalls[0]?.prompt ?? []
-		const system = prompt.find((m) => m.role === 'system')
-		const user = prompt.find((m) => m.role === 'user')
-		expect(system?.providerOptions).toMatchObject({
-			anthropic: { cacheControl: { type: 'ephemeral', ttl: '1h' } }
-		})
-		expect(user?.providerOptions).toMatchObject({
-			anthropic: { cacheControl: { type: 'ephemeral' } }
-		})
-		expect(
-			(user?.providerOptions?.anthropic as { cacheControl?: { ttl?: string } })
-				?.cacheControl?.ttl
-		).toBeUndefined()
 	})
 })

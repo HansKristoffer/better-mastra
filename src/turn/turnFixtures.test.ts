@@ -20,6 +20,7 @@ import { z } from 'zod'
 import {
 	type ChatTurnBody,
 	type ChatTurnDeps,
+	type ChatTurnPlan,
 	type ChatTurnResult,
 	createChatAgent,
 	createReplySuggestionsAgent,
@@ -174,6 +175,8 @@ export function createHarness(
 		readonly replies?: readonly ModelReply[]
 		readonly suggestions?: readonly ModelReply[]
 		readonly maxSteps?: number
+		/** Merged over the default plan `prepare` returns. */
+		readonly plan?: Partial<ChatTurnPlan>
 		readonly overrides?: Partial<ChatTurnDeps<string, ChatTurnBody, Scope>>
 	} = {}
 ) {
@@ -252,8 +255,8 @@ export function createHarness(
 				held.delete(threadId)
 			}
 		},
-		prepare: async ({ scope, threadKey }) => ({
-			requestContext: requestContext.create(scope, threadKey),
+		prepare: async ({ scope }) => ({
+			requestContext: requestContext.create(scope),
 			plan: {
 				instructions: 'Stable instructions.',
 				signal: 'Now on the budget page.',
@@ -266,7 +269,8 @@ export function createHarness(
 					[RENAME_TOOL]: rename
 				},
 				toolTiers: { [LOOKUP_TOOL]: 'read', [DELETE_TOOL]: 'approval' },
-				maxSteps: options.maxSteps ?? 4
+				maxSteps: options.maxSteps ?? 4,
+				...options.plan
 			}
 		}),
 		sinks: {

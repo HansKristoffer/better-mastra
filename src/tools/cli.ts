@@ -9,16 +9,11 @@
 import { readFile, writeFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { isRecord } from 'hanzio'
 import { CliError, defineCli, defineCommand } from 'hanzio/cli'
 import { z } from 'zod'
 
 import type { DefinedTool } from './defineTool.js'
-import {
-	buildToolManifest,
-	renderToolManifestSource,
-	type ToolManifest
-} from './manifest.js'
+import { buildToolManifest, renderToolManifestSource } from './manifest.js'
 
 const cli = defineCli({
 	name: 'better-mastra-tool-manifest',
@@ -34,9 +29,7 @@ const cli = defineCli({
 				.string()
 				.default('tools')
 				.meta({ positional: true })
-				.describe(
-					'Export holding the defineTool array, factory or static manifest'
-				),
+				.describe('Export holding the defineTool array'),
 			name: z
 				.string()
 				.default('toolManifest')
@@ -48,39 +41,21 @@ const cli = defineCli({
 				.describe(
 					'Annotate the export with <Type>:<module> instead of as const'
 				),
-			preload: z
-				.string()
-				.optional()
-				.describe('Module to import before <module> (e.g. env/secret stubs)'),
 			check: z
 				.boolean()
 				.describe('Write nothing; fail when <out> is out of date')
 		}),
 		run: async (input) => {
-			if (input.preload) {
-				await import(pathToFileURL(resolve(input.preload)).href)
-			}
 			const loaded = (await import(
 				pathToFileURL(resolve(input.module)).href
 			)) as Record<string, unknown>
-			const exported = loaded[input.export]
-			const resolved =
-				typeof exported === 'function'
-					? await (exported as () => unknown | Promise<unknown>)()
-					: exported
-			let manifest: ToolManifest<string>
-			let count: number
-			if (Array.isArray(resolved)) {
-				manifest = buildToolManifest(resolved as DefinedTool[])
-				count = resolved.length
-			} else if (isRecord(resolved)) {
-				manifest = resolved as ToolManifest<string>
-				count = Object.keys(manifest).length
-			} else {
+			const tools = loaded[input.export]
+			if (!Array.isArray(tools)) {
 				throw new CliError(
-					`${input.module} has no array, factory or manifest export named ${input.export}.`
+					`${input.module} has no array export named ${input.export}.`
 				)
 			}
+			const manifest = buildToolManifest(tools as DefinedTool[])
 			const separator = input.type?.indexOf(':') ?? -1
 			const source = renderToolManifestSource(manifest, {
 				exportName: input.name,
@@ -101,7 +76,7 @@ const cli = defineCli({
 				return `${input.out} is up to date.`
 			}
 			await writeFile(out, source)
-			return `Wrote ${count} tools to ${input.out}.`
+			return `Wrote ${tools.length} tools to ${input.out}.`
 		}
 	})
 })

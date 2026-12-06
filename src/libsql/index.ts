@@ -1,8 +1,8 @@
 import { LibSQLStore } from '@mastra/libsql'
-import type { MastraStorage } from '../runtime/storage.js'
-import { asMastraStorage } from '../runtime/type-bridge.js'
+import type { MastraStorage } from '../pg/storage.js'
+import { asMastraStorage } from '../pg/type-bridge.js'
 
-export type { MastraStorage } from '../runtime/storage.js'
+export type { MastraStorage } from '../pg/storage.js'
 
 /** Mastra storage on libSQL (a local file or Turso). Needs `@mastra/libsql`. */
 export function libsqlStorage(

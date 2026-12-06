@@ -6,17 +6,12 @@
  * really ended, Stop and a gone client included, and before the client sees
  * the stream close. After the closing work an epilogue may add parts of its
  * own, such as the replies offered after the answer. They follow the answer's
- * `finish`, so the answer is never held for them; `holdFinish` keeps the
- * earlier order, where the finish waits for the epilogue.
+ * `finish`, so the answer is never held for them.
  */
 
 import type { UIMessageChunk } from 'ai'
 
-import {
-	isUserFacingPart,
-	toUserFacingMessage,
-	USER_MESSAGE_PART
-} from '../protocol/index.js'
+import { isUserFacingPart } from '../protocol/index.js'
 
 /** How the stream ended for the client: read to the end, or the client went away first. */
 export type TurnStreamEnding = 'finished' | 'cancelled'
@@ -34,17 +29,10 @@ export interface UserFacingStreamHandlers {
 	 * when it ends. It must not throw.
 	 */
 	epilogue?(send: (chunk: UIMessageChunk) => void): Promise<void>
-	/**
-	 * Holds the answer's `finish` until the epilogue has run, for a client
-	 * that stops reading at `finish`. Default false.
-	 */
-	holdFinish?: boolean
 	/** The only error text the client receives. */
 	errorSentence?: string
-	onInternalError?(error: unknown): void
+	onInternalError(error: unknown): void
 }
-
-export { isUserFacingPart, toUserFacingMessage, USER_MESSAGE_PART }
 
 /** The default only error text a client receives; the real error stays in the server log. */
 export const TURN_ERROR_SENTENCE =
@@ -53,13 +41,13 @@ export const TURN_ERROR_SENTENCE =
 /** The stream the client receives for one turn. */
 export function toUserFacingStream(
 	source: ReadableStream<UIMessageChunk>,
-	handlers: UserFacingStreamHandlers = {}
+	handlers: UserFacingStreamHandlers
 ): ReadableStream<UIMessageChunk> {
 	const errorChunk: UIMessageChunk = {
 		type: 'error',
 		errorText: handlers.errorSentence ?? TURN_ERROR_SENTENCE
 	}
-	const report = handlers.onInternalError ?? defaultReport
+	const report = (error: unknown) => handlers.onInternalError(error)
 	let clientGone = false
 
 	return new ReadableStream<UIMessageChunk>({
@@ -90,9 +78,6 @@ async function pump(
 	errorChunk: UIMessageChunk,
 	report: (error: unknown) => void
 ): Promise<void> {
-	// With `holdFinish`, the answer's finish waits for the epilogue.
-	const holdsFinish = handlers.holdFinish === true && !!handlers.epilogue
-	let finish: UIMessageChunk | undefined
 	let { afterStart } = handlers
 	// An observer that throws must not stop the read: the run would never be
 	// read to its end, and the turn's closing work would never run.
@@ -111,15 +96,13 @@ async function pump(
 
 			observe(chunk)
 
-			if (chunk.type === 'finish' && holdsFinish) {
-				finish = chunk
-			} else if (isUserFacingPart(chunk)) {
-				send(chunk.type === 'error' ? errorChunk : chunk)
+			if (!isUserFacingPart(chunk)) continue
 
-				if (chunk.type === 'start' && afterStart) {
-					send(afterStart)
-					afterStart = undefined
-				}
+			send(chunk.type === 'error' ? errorChunk : chunk)
+
+			if (chunk.type === 'start' && afterStart) {
+				send(afterStart)
+				afterStart = undefined
 			}
 		}
 	} catch (error) {
@@ -133,11 +116,4 @@ async function pump(
 	if (handlers.epilogue && ending() === 'finished') {
 		await handlers.epilogue(send)
 	}
-
-	if (finish) send(finish)
-}
-
-function defaultReport(error: unknown): void {
-	// biome-ignore lint/suspicious/noConsole: the default logger, which apps replace.
-	console.error('[better-mastra] the turn stream failed', error)
 }

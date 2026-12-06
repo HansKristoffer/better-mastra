@@ -112,15 +112,13 @@ export async function runEvalSuite<C extends EvalCase<unknown>>(
 /** The cases a suite holds, or those whose id starts with one of the prefixes; throws when none match. */
 export function selectCases<C extends EvalCase<unknown>>(
 	cases: readonly C[],
-	filter: { suite?: string; prefixes?: readonly string[]; tag?: string }
+	filter: { suite?: string; prefixes?: readonly string[] }
 ) {
 	const prefixes = filter.prefixes ?? []
 	const selected = cases.filter((testCase) =>
 		prefixes.length
 			? prefixes.some((prefix) => testCase.id.startsWith(prefix))
-			: (filter.suite === undefined ||
-					testCase.suites.includes(filter.suite)) &&
-				(filter.tag === undefined || (testCase.tags ?? []).includes(filter.tag))
+			: filter.suite === undefined || testCase.suites.includes(filter.suite)
 	)
 	if (selected.length === 0) throw new Error('No eval case matches')
 	return selected

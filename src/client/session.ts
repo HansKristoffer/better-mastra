@@ -21,7 +21,6 @@
  */
 
 import {
-	type ChatInit,
 	DefaultChatTransport,
 	type FileUIPart,
 	type FinishReason,
@@ -38,13 +37,17 @@ import {
 	typedSwitch
 } from 'hanzio'
 
-import type { ChatErrors } from '../protocol/index.js'
 import {
-	CLIENT_ACTION_DISPATCHER_TOOL,
+	ANSWER_COMPLETE_PART,
+	type ClientToolDef,
+	isUserFacingPart,
+	REPLY_SUGGESTIONS_PART,
+	USER_MESSAGE_PART
+} from '../protocol/index.js'
+import {
 	CLIENT_ACTION_UNAVAILABLE,
 	type ClientAction,
 	type ClientToolCall,
-	type ClientToolDef,
 	runClientAction,
 	toClientToolDefs
 } from './actions.js'
@@ -52,29 +55,25 @@ import { ObservableChat } from './chat.js'
 import {
 	type ClassifyChatError,
 	classifyChatError,
-	createChatErrorClassifier,
 	isConnectionLost,
 	readErrorResponse
 } from './errors.js'
 import type { ChatFetch } from './fetch.js'
 import {
-	ANSWER_COMPLETE_PART,
 	countShownParts,
 	findStrandedToolCalls,
-	isUserFacingPart,
 	mergeThreadMessages,
-	REPLY_SUGGESTIONS_PART,
 	readReplySuggestions,
 	readUserMessage,
 	STRANDED_TOOL_ERROR,
-	selectRequestMessages,
-	type ToolPart,
-	USER_MESSAGE_PART
+	selectRequestMessages
 } from './messages.js'
+import type { ToolPart } from './parts.js'
 import {
 	expiredChanges,
 	isApprovalStepAnswered,
 	type PendingChange,
+	pendingApproval,
 	readWaitingChanges,
 	rebuildPendingApprovals
 } from './pending.js'
@@ -159,21 +158,12 @@ export interface ChatSessionOptions<TResumeData = unknown> {
 	/** The client actions requests offer and the session carries out, read per request: the screen on top may change. */
 	readonly clientActions?:
 		readonly ClientAction[] | (() => readonly ClientAction[])
-	/**
-	 * Static dispatcher tool name (`run_page_action` by default) unwrapped into
-	 * matching `clientActions`. Pass `false` to disable.
-	 */
-	readonly clientActionDispatcher?: string | false
-	/** App error codes from `defineChatErrors` so renamed `change_expired` and retryable codes classify accurately. */
-	readonly errors?: Pick<ChatErrors<string>, 'rename'>
 	/** Reads a refusal from a response that is not OK. */
 	readonly classifyError?: ClassifyChatError
 	/** Which parts count as shown; observational memory's never do. */
 	readonly isUserFacingPart?: (part: UIMessage['parts'][number]) => boolean
 	/** The server keeps a run going when the connection drops, and serves its stream and stop routes. */
 	readonly resume?: boolean
-	/** Delay before reattaching after a mid-stream disconnect (ms, jittered ±25%). Default 150 ms; 0 disables. */
-	readonly resumeRetryDelayMs?: number
 	/** When to reattach to a running answer, with `resume`. */
 	readonly resumeOn?: readonly ResumeSignal[]
 	/** A tool's result arrived on the live stream, once per call: refresh the app's data after a write. */
@@ -192,8 +182,6 @@ export interface ChatSessionOptions<TResumeData = unknown> {
 		readonly message: UIMessage | undefined
 	}) => void
 	readonly onFailure?: (report: ChatFailureReport) => void
-	readonly onData?: ChatInit<UIMessage>['onData']
-	readonly generateId?: () => string
 }
 
 /** The user's answer to one waiting approval. */
@@ -271,6 +259,12 @@ const NO_REPLY_SUGGESTIONS: readonly string[] = []
 
 const NO_ACTIONS: readonly ClientAction[] = []
 
+/** Wait before reattaching after a mid-stream disconnect, jittered ±25%. */
+const RESUME_RETRY_DELAY_MS = 150
+
+/** The most sessions `createChatSessions` keeps before it evicts idle ones that are not on screen. */
+const MAX_SESSIONS = 50
+
 /** A request that ended with its answer. */
 const ANSWERED: RequestEnd = {
 	isAbort: false,
@@ -287,18 +281,9 @@ export function createChatSession<TResumeData = unknown>(
 	options: ChatSessionOptions<TResumeData>
 ): ChatSession<TResumeData> {
 	const { threadId } = options
-	const classifyError =
-		options.classifyError ??
-		(options.errors
-			? createChatErrorClassifier(options.errors)
-			: classifyChatError)
+	const classifyError = options.classifyError ?? classifyChatError
 	const isUserFacing = options.isUserFacingPart ?? isUserFacingPart
 	const resumable = options.resume === true
-	const resumeRetryDelayMs = options.resumeRetryDelayMs ?? 150
-	const dispatcherTool =
-		options.clientActionDispatcher === false
-			? undefined
-			: (options.clientActionDispatcher ?? CLIENT_ACTION_DISPATCHER_TOOL)
 	const changes = createEmitter<{ change: undefined }>()
 	let snapshot: ChatSessionSnapshot = {
 		turn: initialChatTurnState,
@@ -322,12 +307,8 @@ export function createChatSession<TResumeData = unknown>(
 	let requestCount = 0
 	/** The parts the answer showed when the request started; only new ones count as shown. */
 	let shownPartsBefore = 0
-	/** Try again writes the answer again from the user's message, rather than going on with a failed one. */
-	let startsOver = false
 	/** Once the user writes, the replies still arriving come too late to show. */
 	let offersReplies = true
-	/** The resume the request in flight sends, read by the transport. */
-	let pendingResume: RunResume | undefined
 	/** The messages on screen when the request started; the answer it streams is not among them. */
 	let shownBeforeRequest = new Set<string>()
 	let requestError: Error | undefined
@@ -346,7 +327,6 @@ export function createChatSession<TResumeData = unknown>(
 		return typeof actions === 'function' ? actions() : (actions ?? NO_ACTIONS)
 	}
 	const isClientAction = (toolName: string) =>
-		(dispatcherTool !== undefined && toolName === dispatcherTool) ||
 		clientActions().some((action) => action.name === toolName)
 	const isClientResult = (part: ToolPart) =>
 		postedErrors.has(part.toolCallId) || isClientAction(getToolName(part))
@@ -354,9 +334,6 @@ export function createChatSession<TResumeData = unknown>(
 	const chat = new ObservableChat<UIMessage>({
 		id: threadId,
 		...(options.messages === undefined ? {} : { messages: options.messages }),
-		...(options.generateId === undefined
-			? {}
-			: { generateId: options.generateId }),
 		transport: new DefaultChatTransport<UIMessage>({
 			api: options.transport.api,
 			...(options.transport.fetch === undefined
@@ -368,12 +345,14 @@ export function createChatSession<TResumeData = unknown>(
 			// The server's stream route replays the run from its start.
 			resumeStreamIsReplay: true,
 			prepareSendMessagesRequest: async ({ messages, trigger }) => {
+				const { turn } = snapshot
 				const request: ChatRequest<TResumeData> = {
 					threadId,
 					messages: selectRequestMessages(messages, { isClientResult }),
 					trigger,
 					// The session only stores what `resumeRun` was given.
-					resume: pendingResume as RunResume<TResumeData> | undefined,
+					resume: ('userTurn' in turn ? turn.userTurn.resume : undefined) as
+						RunResume<TResumeData> | undefined,
 					clientTools: toClientToolDefs(clientActions())
 				}
 
@@ -400,8 +379,6 @@ export function createChatSession<TResumeData = unknown>(
 			}
 		},
 		onData: (part) => {
-			options.onData?.(part)
-
 			if (part.type === USER_MESSAGE_PART) {
 				showQuestion(readUserMessage(part.data))
 				return
@@ -463,10 +440,7 @@ export function createChatSession<TResumeData = unknown>(
 	const unsubscribeChat = chat.subscribe(() => {
 		if (disposed) return
 
-		if (
-			snapshot.turn.kind === 'requesting' &&
-			countShownParts(chat.lastMessage, isUserFacing) > shownPartsBefore
-		) {
+		if (snapshot.turn.kind === 'requesting' && shownNow() > shownPartsBefore) {
 			dispatch({ kind: 'content-shown' })
 		}
 
@@ -508,22 +482,18 @@ export function createChatSession<TResumeData = unknown>(
 					endUnsentRequest()
 				}
 			},
-			request: () => {
+			request: (request) => {
 				if (focused) {
-					startNextRequest()
+					startNextRequest(request.startOver === true)
 				} else {
 					endUnsentRequest()
 				}
 			},
 			'resume-stream': () => {
-				if (resumeRetryDelayMs <= 0) {
-					startRequest('resume', () => chat.resumeStream())
-					return
-				}
 				clearTimeout(resumeTimer)
 				const number = requestCount
 				const jitteredMs = Math.round(
-					resumeRetryDelayMs * (0.75 + Math.random() * 0.5)
+					RESUME_RETRY_DELAY_MS * (0.75 + Math.random() * 0.5)
 				)
 				resumeTimer = setTimeout(() => {
 					resumeTimer = undefined
@@ -531,7 +501,7 @@ export function createChatSession<TResumeData = unknown>(
 						disposed ||
 						!focused ||
 						number !== requestCount ||
-						!isOneOf(['requesting', 'streaming'], snapshot.turn.kind)
+						!isInFlight()
 					) {
 						return
 					}
@@ -546,9 +516,9 @@ export function createChatSession<TResumeData = unknown>(
 			'restore-draft': (restore) => {
 				restoreDraft(restore.text)
 			},
-			'resume-run': (resume) => {
+			'resume-run': () => {
 				if (focused) {
-					sendResume(resume.resume)
+					sendResume()
 				} else {
 					endUnsentRequest()
 				}
@@ -597,24 +567,32 @@ export function createChatSession<TResumeData = unknown>(
 	 * message holds the client's results (a follow-up, or a retry of one), and
 	 * writes it again otherwise.
 	 */
-	function startNextRequest(): void {
+	function startNextRequest(startOver: boolean): void {
 		const continues =
-			!startsOver &&
+			!startOver &&
 			selectRequestMessages(chat.messages, { isClientResult }).at(-1)?.role ===
 				'assistant'
 
-		shownPartsBefore = continues
-			? countShownParts(chat.lastMessage, isUserFacing)
-			: 0
+		shownPartsBefore = continues ? shownNow() : 0
 		startRequest('send', () =>
 			continues ? chat.sendMessage() : chat.regenerate()
 		)
 	}
 
-	/** A resume goes on with the answer that shows the suspended run. */
-	function sendResume(resume: RunResume): void {
-		shownPartsBefore = countShownParts(chat.lastMessage, isUserFacing)
-		startRequest('send', () => chat.sendMessage(), resume)
+	/** A resume goes on with the answer that shows the suspended run; the transport reads it from the user turn. */
+	function sendResume(): void {
+		shownPartsBefore = shownNow()
+		startRequest('send', () => chat.sendMessage())
+	}
+
+	/** The parts the newest message shows now. */
+	function shownNow(): number {
+		return countShownParts(chat.lastMessage, isUserFacing)
+	}
+
+	/** A request of the user turn is in flight. */
+	function isInFlight(): boolean {
+		return isOneOf(['requesting', 'streaming'], snapshot.turn.kind)
 	}
 
 	/**
@@ -635,7 +613,7 @@ export function createChatSession<TResumeData = unknown>(
 		}
 
 		resetRequest()
-		shownPartsBefore = countShownParts(chat.lastMessage, isUserFacing)
+		shownPartsBefore = shownNow()
 		sendsApprovalAnswers = true
 
 		return true
@@ -689,13 +667,8 @@ export function createChatSession<TResumeData = unknown>(
 	 * the AI SDK is done with it. The AI SDK runs one request at a time, so one
 	 * still delivering its replies is ended first.
 	 */
-	function startRequest(
-		kind: RequestKind,
-		request: () => Promise<void>,
-		resume?: RunResume
-	): void {
+	function startRequest(kind: RequestKind, request: () => Promise<void>): void {
 		resetRequest()
-		pendingResume = resume
 
 		const number = requestCount
 		const finish = (rejection?: Error) => {
@@ -708,11 +681,7 @@ export function createChatSession<TResumeData = unknown>(
 			if (!repliesStreaming) return request()
 			repliesStreaming = false
 			return chat.stop().then(() => {
-				if (
-					disposed ||
-					number !== requestCount ||
-					!isOneOf(['requesting', 'streaming'], snapshot.turn.kind)
-				) {
+				if (disposed || number !== requestCount || !isInFlight()) {
 					return
 				}
 				return request()
@@ -731,10 +700,7 @@ export function createChatSession<TResumeData = unknown>(
 	 * message goes out without waiting for them.
 	 */
 	function endTurnAtAnswer(): void {
-		if (
-			repliesStreaming ||
-			!isOneOf(['requesting', 'streaming'], snapshot.turn.kind)
-		) {
+		if (repliesStreaming || !isInFlight()) {
 			return
 		}
 
@@ -753,7 +719,6 @@ export function createChatSession<TResumeData = unknown>(
 		}
 
 		offersReplies = true
-		pendingResume = undefined
 		requestError = undefined
 		requestEnd = undefined
 		actionCalls = []
@@ -931,11 +896,7 @@ export function createChatSession<TResumeData = unknown>(
 
 		for (const call of calls) {
 			if (disposed) return
-			const running = runClientAction(chat, clientActions(), call, {
-				...(options.clientActionDispatcher !== undefined && {
-					dispatcherTool: options.clientActionDispatcher
-				})
-			})
+			const running = runClientAction(chat, clientActions(), call)
 			if (running === null) {
 				// Screen navigated away mid-stream: post an error output so the next
 				// request never sends an unanswered tool call.
@@ -1046,9 +1007,7 @@ export function createChatSession<TResumeData = unknown>(
 		},
 		stop,
 		tryAgain: () => {
-			startsOver = true
 			dispatch({ kind: 'try-again-pressed' })
-			startsOver = false
 		},
 		regenerate: () => {
 			const { messages } = chat
@@ -1060,9 +1019,7 @@ export function createChatSession<TResumeData = unknown>(
 				return
 			}
 
-			startsOver = true
 			dispatch({ kind: 'regenerate-pressed' })
-			startsOver = false
 		},
 		answerApproval: ({ approvalId, approved, reason }) => {
 			const turn = snapshot.turn
@@ -1170,6 +1127,33 @@ export function createChatSession<TResumeData = unknown>(
 	}
 }
 
+/**
+ * Answers the approval the session's turn shows, only while it shows
+ * `approvalId`: false, and nothing sent, once the session changed or the
+ * approval was answered, so a dialog left open never answers another one.
+ */
+export function respondToApproval(
+	session: ChatSession,
+	approvalId: string,
+	approved: boolean,
+	reason?: string
+): boolean {
+	const shown = pendingApproval(
+		session.getSnapshot().turn,
+		session.chat.getSnapshot().messages
+	)
+
+	if (shown?.approvalId !== approvalId) return false
+
+	session.answerApproval({
+		approvalId,
+		approved,
+		...(reason === undefined ? {} : { reason })
+	})
+
+	return true
+}
+
 /** The sessions of an app session by key (a thread, a workspace), created on first use and shared by every screen. */
 export interface ChatSessions {
 	/** The key's session, created the first time it is asked for. */
@@ -1183,13 +1167,9 @@ export interface ChatSessions {
 }
 
 export function createChatSessions(
-	create: (key: string) => ChatSession,
-	options: {
-		/** Maximum cached sessions before evicting the least-recently-used idle unfocused session. Default 50 (0 disables). */
-		readonly maxSessions?: number
-	} = {}
+	create: (key: string) => ChatSession
 ): ChatSessions {
-	const maxSessions = options.maxSessions ?? 50
+	// Map order is use order: the first entries are the least recently used.
 	const sessions = new Map<string, ChatSession>()
 	let focusedKey: string | undefined
 
@@ -1198,12 +1178,12 @@ export function createChatSessions(
 		sessions.set(key, session)
 	}
 
+	/** Past the bound, disposes the least recently used sessions that are idle or failed and not on screen. */
 	const evictIfNeeded = () => {
-		if (maxSessions <= 0 || sessions.size <= maxSessions) return
 		for (const [key, session] of sessions) {
-			if (sessions.size <= maxSessions) break
+			if (sessions.size <= MAX_SESSIONS) break
 			if (key === focusedKey) continue
-			const kind = session.getSnapshot().turn.kind
+			const { kind } = session.getSnapshot().turn
 			if (kind === 'idle' || kind === 'failed') {
 				session.dispose()
 				sessions.delete(key)

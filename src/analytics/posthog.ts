@@ -2,14 +2,10 @@
  * PostHog LLM analytics for a chat turn without any of its text: one
  * `$ai_generation` event per model call, under the turn's trace id. The
  * sender posts to PostHog's capture API with `fetch`, so no PostHog SDK is
- * needed; an app that has `posthog-node` can pass its `capture` instead.
+ * needed; the events also fit `posthog-node`'s `capture`.
  */
 
-import {
-	type ModelCall,
-	readModelCalls,
-	readTurnTraceId
-} from './modelCalls.js'
+import type { ModelCall } from './modelCalls.js'
 
 /** One event as PostHog's capture API and `posthog-node`'s `capture` take it. */
 export interface PostHogEvent {
@@ -18,12 +14,10 @@ export interface PostHogEvent {
 	readonly properties: Readonly<Record<string, string | number | boolean>>
 }
 
-/** Sends one event; it must not throw. May expose `batch` to send a group in one HTTP request. */
-export type PostHogCapture = ((event: PostHogEvent) => void | Promise<void>) & {
-	readonly batch?: (events: readonly PostHogEvent[]) => void | Promise<void>
-}
+/** Sends one event; it must not throw. */
+export type PostHogCapture = (event: PostHogEvent) => void | Promise<void>
 
-export const POSTHOG_US_HOST = 'https://us.i.posthog.com'
+const POSTHOG_US_HOST = 'https://us.i.posthog.com'
 export const POSTHOG_EU_HOST = 'https://eu.i.posthog.com'
 
 /**
@@ -31,13 +25,10 @@ export const POSTHOG_EU_HOST = 'https://eu.i.posthog.com'
  * send goes to `onError`, without the event's properties. Events carry
  * `$geoip_disable`, because a server's address says nothing about where the
  * user is. Without an API key it sends nothing.
- *
- * Also exposes `capture.batch(events)` which posts multiple events to `/batch/`
- * in a single HTTP request (used automatically by `posthogGenerations`).
  */
 export function createPostHogCapture(options: {
 	readonly apiKey: string | undefined
-	/** `POSTHOG_US_HOST` (default), `POSTHOG_EU_HOST` or your own. */
+	/** PostHog's US host (default), `POSTHOG_EU_HOST` or your own. */
 	readonly host?: string
 	readonly fetch?: typeof fetch
 	/** A send that takes longer is abandoned. Default 5 s. */
@@ -49,25 +40,14 @@ export function createPostHogCapture(options: {
 }): PostHogCapture {
 	const { apiKey, onError } = options
 	const send = options.fetch ?? fetch
-	const baseHost = (options.host ?? POSTHOG_US_HOST).replace(/\/+$/, '')
-	const singleUrl = `${baseHost}/i/v0/e/`
-	const batchUrl = `${baseHost}/batch/`
+	const url = `${(options.host ?? POSTHOG_US_HOST).replace(/\/+$/, '')}/i/v0/e/`
 	const timeoutMs = options.timeoutMs ?? 5_000
 
-	if (!apiKey) {
-		const noop: PostHogCapture = Object.assign(() => {}, {
-			batch: () => {}
-		})
-		return noop
-	}
+	if (!apiKey) return () => {}
 
-	const captureSingle = async ({
-		event,
-		distinctId,
-		properties
-	}: PostHogEvent) => {
+	return async ({ event, distinctId, properties }: PostHogEvent) => {
 		try {
-			const response = await send(singleUrl, {
+			const response = await send(url, {
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },
 				body: JSON.stringify({
@@ -89,41 +69,6 @@ export function createPostHogCapture(options: {
 			onError?.(error, { event })
 		}
 	}
-
-	const captureBatch = async (events: readonly PostHogEvent[]) => {
-		if (events.length === 0) return
-		if (events.length === 1) {
-			await captureSingle(events[0]!)
-			return
-		}
-		const eventName = events[0]!.event
-		try {
-			const response = await send(batchUrl, {
-				method: 'POST',
-				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({
-					api_key: apiKey,
-					batch: events.map(({ event, distinctId, properties }) => ({
-						event,
-						distinct_id: distinctId,
-						properties: { ...properties, $geoip_disable: true }
-					}))
-				}),
-				signal: AbortSignal.timeout(timeoutMs)
-			})
-
-			if (!response.ok) {
-				onError?.(new Error('PostHog rejected an event.'), {
-					event: eventName,
-					status: response.status
-				})
-			}
-		} catch (error) {
-			onError?.(error, { event: eventName })
-		}
-	}
-
-	return Object.assign(captureSingle, { batch: captureBatch })
 }
 
 /**
@@ -177,76 +122,5 @@ export function toAiGenerationEvent(
 					entry[1] !== undefined
 			)
 		)
-	}
-}
-
-/**
- * A `sinks.usage` for `runChatTurn` that sends one `$ai_generation` per model
- * call of the turn (batched into one HTTP call when `capture.batch` exists).
- * A turn without a Mastra trace sends none unless `traceId` provides a fallback
- * (e.g. `() => crypto.randomUUID()` when `observabilitySchema: false`).
- * `identify` returns undefined for a user who must not be tracked.
- */
-export function posthogGenerations<TScope>(options: {
-	readonly capture: PostHogCapture
-	identify(
-		scope: TScope,
-		labels: Readonly<Record<string, string | number | boolean | null>>
-	):
-		| {
-				readonly distinctId: string
-				readonly sessionId?: string | undefined
-				readonly properties?: Readonly<
-					Record<string, string | number | boolean | undefined>
-				>
-		  }
-		| undefined
-	readonly provider?: string
-	readonly spanName?: string
-	readonly costOf?: (
-		step: unknown,
-		call: Omit<ModelCall, 'costUsd'>
-	) => number | undefined
-	/**
-	 * Fallback trace id when Mastra observability is off and steps carry no
-	 * `traceId` (e.g. `() => crypto.randomUUID()`).
-	 */
-	readonly traceId?: (event: {
-		readonly scope: TScope
-		readonly labels: Readonly<Record<string, string | number | boolean | null>>
-		readonly modelId: string
-		readonly steps: readonly unknown[]
-	}) => string | undefined
-}): (event: {
-	readonly scope: TScope
-	readonly labels: Readonly<Record<string, string | number | boolean | null>>
-	readonly modelId: string
-	readonly steps: readonly unknown[]
-}) => void {
-	return (event) => {
-		const who = options.identify(event.scope, event.labels)
-		const traceId = readTurnTraceId(event.steps) ?? options.traceId?.(event)
-
-		if (!who || !traceId) return
-
-		const calls = readModelCalls(event.steps, event.modelId, options)
-		if (calls.length === 0) return
-
-		const events = calls.map((call) =>
-			toAiGenerationEvent(call, {
-				...who,
-				traceId,
-				...(options.provider && { provider: options.provider }),
-				...(options.spanName && { spanName: options.spanName })
-			})
-		)
-
-		if (options.capture.batch) {
-			void options.capture.batch(events)
-		} else {
-			for (const phEvent of events) {
-				void options.capture(phEvent)
-			}
-		}
 	}
 }

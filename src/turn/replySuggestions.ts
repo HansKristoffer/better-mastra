@@ -15,28 +15,20 @@ import { z } from 'zod'
 import { timeoutSignal } from 'hanzio'
 
 import {
-	ANSWER_COMPLETE_PART,
-	REPLY_SUGGESTION_MAX_LENGTH,
 	REPLY_SUGGESTIONS_MAX,
 	REPLY_SUGGESTIONS_PART,
 	toReplySuggestions
 } from '../protocol/index.js'
 import { asAgentModel } from './agent.js'
-import type { ChatTurnPlan, ProviderOptions } from './types.js'
-
-export {
-	ANSWER_COMPLETE_PART,
-	REPLY_SUGGESTION_MAX_LENGTH,
-	REPLY_SUGGESTIONS_MAX,
-	REPLY_SUGGESTIONS_PART,
-	toReplySuggestions
-}
 
 /** One id, so each new list replaces the one before it in the client. */
 const REPLY_SUGGESTIONS_PART_ID = 'reply-suggestions'
 const DEFAULT_MAX_QUESTION_CHARS = 2_000
 const DEFAULT_MAX_ANSWER_CHARS = 4_000
-const DEFAULT_EMIT_INTERVAL_MS = 120
+/** How long the replies may take before none are offered. */
+const TIMEOUT_MS = 6_000
+/** The least time between two updates of a list that did not grow. */
+const EMIT_INTERVAL_MS = 120
 
 export const replySuggestionsSchema = z.object({
 	suggestions: z.array(z.string()).max(REPLY_SUGGESTIONS_MAX)
@@ -57,25 +49,13 @@ export function createReplySuggestionsAgent(input: {
 	readonly name?: string
 	readonly instructions: string
 	readonly model: () => LanguageModel
-	/**
-	 * The model's options on every call, as `resolveLlm()` returns them. Set
-	 * the reasoning effort here: a model left at its provider's default may
-	 * think for longer than the replies are worth waiting for.
-	 */
-	readonly providerOptions?: ChatTurnPlan['providerOptions']
 }): Agent {
 	return new Agent({
 		id: input.id,
 		name: input.name ?? input.id,
 		instructions: input.instructions,
 		model: () => asAgentModel(input.model()),
-		maxRetries: 0,
-		...(input.providerOptions && {
-			// Mastra types each provider's options; the AI SDK's are the same record, untyped.
-			defaultOptions: {
-				providerOptions: input.providerOptions as ProviderOptions
-			}
-		})
+		maxRetries: 0
 	})
 }
 
@@ -99,9 +79,13 @@ export function toReplySuggestionsMessage(
 	return `User: ${clippedQuestion}\nAssistant: ${clippedAnswer}`
 }
 
-/** Streams the replies into `send`, each chunk the whole list so far; sends nothing when the model offers none, fails or runs out of time. */
+/**
+ * Streams the replies into `send`, each chunk the whole list so far: at once
+ * when the list grows, otherwise at most every 120 ms, and the final list at
+ * the end. Sends nothing when the model offers none, fails or runs out of time.
+ */
 export async function sendReplySuggestions(input: {
-	readonly mastra: Mastra | (() => Mastra)
+	readonly mastra: Mastra
 	readonly agentId: string
 	readonly question: string
 	readonly answer: string
@@ -109,23 +93,13 @@ export async function sendReplySuggestions(input: {
 	readonly requestContext?: RequestContext
 	/** The turn's signal: the client stopping ends the call. */
 	readonly signal: AbortSignal
-	readonly timeoutMs?: number
-	/** Minimum interval between incremental SSE suggestion updates. Default 120 ms. */
-	readonly minEmitIntervalMs?: number
 	readonly send: (chunk: UIMessageChunk) => void
-	readonly onUsage?: (usage: {
-		readonly totalUsage: unknown
-		readonly steps: readonly unknown[]
-	}) => void
-	readonly onError?: (error: unknown) => void
+	readonly onError: (error: unknown) => void
 }): Promise<void> {
-	const abortSignal = timeoutSignal(input.timeoutMs ?? 6_000, input.signal)
-	const minEmitIntervalMs = input.minEmitIntervalMs ?? DEFAULT_EMIT_INTERVAL_MS
+	const abortSignal = timeoutSignal(TIMEOUT_MS, input.signal)
 
 	try {
-		const mastra =
-			typeof input.mastra === 'function' ? input.mastra() : input.mastra
-		const stream = await mastra.getAgentById(input.agentId).stream(
+		const stream = await input.mastra.getAgentById(input.agentId).stream(
 			[
 				{
 					role: 'user',
@@ -136,63 +110,43 @@ export async function sendReplySuggestions(input: {
 				structuredOutput: { schema: replySuggestionsSchema },
 				requestContext: input.requestContext ?? new RequestContext(),
 				abortSignal,
-				tracingOptions: { tags: ['surface:reply-suggestions'] },
-				...(input.onUsage && {
-					onFinish: (event: {
-						totalUsage: unknown
-						steps: readonly unknown[]
-					}) =>
-						input.onUsage?.({
-							totalUsage: event.totalUsage,
-							steps: event.steps
-						})
-				})
+				tracingOptions: { tags: ['surface:reply-suggestions'] }
 			}
 		)
-		let sentKey = ''
-		let sentCount = 0
+		let sent: readonly string[] = []
+		let latest: readonly string[] = []
 		let lastEmitAt = 0
-		let latestReplies: readonly string[] = []
-		let latestKey = ''
-
-		const emit = (replies: readonly string[], key: string) => {
-			sentKey = key
-			sentCount = replies.length
+		const emit = () => {
+			sent = latest
 			lastEmitAt = Date.now()
 			input.send({
 				type: REPLY_SUGGESTIONS_PART,
 				id: REPLY_SUGGESTIONS_PART_ID,
-				data: { suggestions: replies },
+				data: { suggestions: latest },
 				transient: true
 			})
 		}
+		const isSent = () => JSON.stringify(latest) === JSON.stringify(sent)
 
 		for await (const partial of stream.objectStream) {
 			const replies = toReplySuggestions(partial.suggestions ?? [])
 			if (replies.length === 0) continue
 
-			const key = JSON.stringify(replies)
-			latestReplies = replies
-			latestKey = key
-
-			if (key === sentKey) continue
-			const now = Date.now()
+			latest = replies
+			if (isSent()) continue
 			if (
-				replies.length > sentCount ||
-				minEmitIntervalMs <= 0 ||
-				now - lastEmitAt >= minEmitIntervalMs
+				replies.length > sent.length ||
+				Date.now() - lastEmitAt >= EMIT_INTERVAL_MS
 			) {
-				emit(replies, key)
+				emit()
 			}
 		}
 
-		if (latestReplies.length > 0 && latestKey !== sentKey) {
-			emit(latestReplies, latestKey)
-		}
+		if (latest.length > 0 && !isSent()) emit()
 
 		// A failed model call ends the stream rather than throwing.
 		if (stream.error) throw stream.error
 	} catch (error) {
-		if (!abortSignal.aborted) input.onError?.(error)
+		if (!abortSignal.aborted) input.onError(error)
 	}
 }

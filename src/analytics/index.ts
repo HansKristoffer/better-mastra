@@ -8,13 +8,8 @@ export {
 export {
 	createPostHogCapture,
 	POSTHOG_EU_HOST,
-	POSTHOG_US_HOST,
 	type PostHogCapture,
 	type PostHogEvent,
-	posthogGenerations,
 	toAiGenerationEvent
 } from './posthog.js'
-export {
-	CONTENT_SPAN_ATTRIBUTES,
-	StripContentProcessor
-} from './stripContent.js'
+export { StripContentProcessor } from './stripContent.js'

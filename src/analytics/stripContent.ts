@@ -12,13 +12,13 @@ import type { AnySpan, SpanOutputProcessor } from '@mastra/core/observability'
  * tool schemas sent to the model, the messages a processor added or removed,
  * and the reason a processor gave for stopping the run, which can quote them.
  */
-export const CONTENT_SPAN_ATTRIBUTES: readonly string[] = [
+const CONTENT_SPAN_ATTRIBUTES: ReadonlySet<string> = new Set([
 	'instructions',
 	'prompt',
 	'tools',
 	'messageListMutations',
 	'tripwireAbort'
-]
+])
 
 /**
  * Strips content from every span and returns the same span: Mastra needs the
@@ -28,20 +28,9 @@ export const CONTENT_SPAN_ATTRIBUTES: readonly string[] = [
  */
 export class StripContentProcessor implements SpanOutputProcessor {
 	readonly name: string
-	readonly #attributes: ReadonlySet<string>
 
-	constructor(
-		options: {
-			readonly name?: string
-			/** Attributes removed beside `CONTENT_SPAN_ATTRIBUTES`. */
-			readonly attributes?: readonly string[]
-		} = {}
-	) {
+	constructor(options: { readonly name?: string } = {}) {
 		this.name = options.name ?? 'strip-content'
-		this.#attributes = new Set([
-			...CONTENT_SPAN_ATTRIBUTES,
-			...(options.attributes ?? [])
-		])
 	}
 
 	process(span?: AnySpan): AnySpan | undefined {
@@ -54,7 +43,7 @@ export class StripContentProcessor implements SpanOutputProcessor {
 		if (span.attributes) {
 			span.attributes = Object.fromEntries(
 				Object.entries(span.attributes).filter(
-					([key]) => !this.#attributes.has(key)
+					([key]) => !CONTENT_SPAN_ATTRIBUTES.has(key)
 				)
 			) as NonNullable<AnySpan['attributes']>
 		}

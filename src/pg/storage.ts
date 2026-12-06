@@ -42,8 +42,6 @@ export type PgStorageOptions = (
 	ssl?: PoolConfig['ssl']
 	/** Wait for a free pool connection before failing. Defaults to 10_000 ms; pass 0 to disable. */
 	connectionTimeoutMillis?: number
-	/** Cancels a runaway query after this many ms (`statement_timeout`). */
-	statementTimeoutMs?: number
 	retention?: RetentionConfig
 	logger?: Logger
 }
@@ -95,26 +93,4 @@ export function initWithRetry(
 		})
 		return running
 	}
-}
-
-/**
- * `pgStorage` from `better-mastra/pg`, loaded on call so the root import never
- * needs `@mastra/pg`.
- * @deprecated Import `pgStorage` from `better-mastra/pg`: it is synchronous.
- */
-export async function pgStorage(
-	options: PgStorageOptions
-): Promise<MastraStorage> {
-	return (await import('../pg/index.js')).pgStorage(options)
-}
-
-/**
- * `libsqlStorage` from `better-mastra/libsql`, loaded on call.
- * @deprecated Import `libsqlStorage` from `better-mastra/libsql`: it is synchronous.
- */
-export async function libsqlStorage(
-	url: string,
-	options: { id?: string } = {}
-): Promise<MastraStorage> {
-	return (await import('../libsql/index.js')).libsqlStorage(url, options)
 }

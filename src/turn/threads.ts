@@ -2,16 +2,13 @@
  * Framework-free handlers for the chat's threads over Mastra memory: list,
  * read a page, delete, rate an answer, and the retention sweep. Every handler
  * takes the caller's scope and answers only threads of the scope's memory
- * resource. Ratings are thumbs feedback on the answer's trace in Mastra's
- * observability, beside its cost and metrics, by default; an app without
- * observability storage passes its own `ratings` store. Not the thread's
- * metadata when observational memory runs: it rewrites the metadata from an
- * earlier read.
+ * resource. Ratings live in the app's own `ratings` store; not the thread's
+ * metadata when observational memory runs, which rewrites the metadata from
+ * an earlier read.
  */
 
 import { toAISdkMessages } from '@mastra/ai-sdk/ui'
 import type { Agent } from '@mastra/core/agent'
-import type { Mastra } from '@mastra/core/mastra'
 import type {
 	MastraDBMessage,
 	MastraMemory,
@@ -24,16 +21,13 @@ import {
 	type WorkflowsStorage
 } from '@mastra/core/storage'
 import type { UIMessage } from 'ai'
-import { compact, invariant, isRecord, must, pMap, safeJsonParse } from 'hanzio'
+import { isRecord, must, pMap, safeJsonParse } from 'hanzio'
 
-import {
-	joinResumedAnswers,
-	type ResumePointOptions
-} from '../client/messages.js'
+import { joinResumedAnswers } from '../client/messages.js'
+import { toUserFacingMessage } from '../protocol/index.js'
 import type { ThreadLock } from '../resumable/lock.js'
 
 import { listPendingChanges, type PendingChange } from './changes.js'
-import { toUserFacingMessage } from './stream.js'
 import type { ThreadKey } from './types.js'
 
 export interface ThreadSummary {
@@ -63,7 +57,7 @@ export interface AnswerRating {
 
 export type DeleteThreadResult = 'deleted' | 'not_found' | 'locked'
 
-/** Where the caller's answer ratings live, in place of Mastra's observability feedback. */
+/** Where the caller's answer ratings live. */
 export interface AnswerRatingStore<TScope> {
 	/** The caller's ratings of these answers of the thread, by message id. */
 	read(
@@ -87,71 +81,26 @@ export interface ThreadHandlersOptions<TScope> {
 	readonly memory: MastraMemory
 	/** The memory resource of the caller; `deriveThreadKey(scope).resourceId`. */
 	resourceId(scope: TScope): string
-	/** The user id ratings are stored for. */
-	userId(scope: TScope): string
 	/**
-	 * Whether a stored thread of the resource is still the caller's (a
-	 * membership that ended, a shared resource). Default: yes. With it,
-	 * `ownsThread` answers a running first turn, whose thread is not stored
-	 * yet, as `undefined`: the live stream knows only the resource, not who
-	 * started it.
+	 * Not read: ratings live in `ratings`. Kept so the options apps pass
+	 * today still compile.
+	 * @deprecated Leave it out.
 	 */
-	belongsTo?(thread: StorageThreadType, scope: TScope): boolean
-	/** The Mastra instance (or lazy getter) with observability storage, for ratings. */
-	readonly mastra?: Mastra | (() => Mastra)
-	/** The rating store when ratings are not observability feedback; `mastra` is then not needed for them. */
+	userId?(scope: TScope): string
+	/** The caller's answer ratings. Without it `get` shows none and `rate` throws. */
 	readonly ratings?: AnswerRatingStore<TScope>
-	/** The chat agent (or lazy getter), for the thread's pending changes and their snapshots. */
-	readonly agent?: Agent | (() => Agent)
+	/** The chat agent, for the thread's pending changes and their snapshots. */
+	readonly agent?: Agent
 	/** Runs a delete under the thread lock; null when a turn holds it. */
 	lock?(key: ThreadKey): Promise<(() => Promise<void>) | null>
 	/** The resumable streams, so `ownsThread` knows a first turn still running before its thread is written. */
-	readonly resumable?: ThreadResumable
-	/**
-	 * Which parts a stored answer resumed after, so `get` shows the
-	 * continuation in the same message (see `joinResumedAnswers`). Default:
-	 * any tool result. Pass the same predicate to `mergeThreadMessages`.
-	 */
-	readonly isResumePoint?: (part: UIMessage['parts'][number]) => boolean
+	readonly resumable?: {
+		readonly resourceOf?: (threadKey: string) => Promise<string | null>
+	}
 }
 
-const USER_SOURCE = 'user'
-const THUMBS = 'thumbs'
-const RATING_VALUES = { up: 1, down: -1 } as const
-/** More thumbs than one user leaves on one answer, even when two ratings race. */
-const THUMBS_PER_READ = 100
-/** Batch size for single-query thread rating lookup before falling back per trace. */
-const BATCH_THUMBS_PER_READ = 500
 /** The workflows an agent run is stored as: its loop and its execution, under one run id. */
 const AGENT_RUN_WORKFLOWS = ['agentic-loop', 'executionWorkflow'] as const
-
-type ThreadResumable = {
-	readonly resourceOf?: (threadKey: string) => Promise<string | null>
-}
-
-/**
- * Whether a thread belongs to a memory resource, as `createChatRoute`'s
- * `ownsThread` answers: `undefined` when no such thread exists yet. When
- * `resumable` is passed, an in-flight first turn (not yet written to storage)
- * is checked against the active stream's recorded resource id.
- */
-export async function ownsThread(input: {
-	readonly memory: Pick<MastraMemory, 'getThreadById'>
-	readonly threadId: string
-	readonly resourceId: string
-	readonly resumable?: ThreadResumable
-}): Promise<boolean | undefined> {
-	const thread = await input.memory.getThreadById({ threadId: input.threadId })
-
-	if (thread) return thread.resourceId === input.resourceId
-
-	const activeResource = await input.resumable?.resourceOf?.(input.threadId)
-	return activeResource ? activeResource === input.resourceId : undefined
-}
-
-function resolveLazy<T>(value: T | (() => T) | undefined): T | undefined {
-	return typeof value === 'function' ? (value as () => T)() : value
-}
 
 /** Whether any recalled message may be a Mastra signal or system reminder requiring `hideSignals: true`. */
 function hasPossibleSignal(messages: readonly MastraDBMessage[]): boolean {
@@ -191,13 +140,10 @@ export function createThreadHandlers<TScope>(
 	options: ThreadHandlersOptions<TScope>
 ) {
 	const { memory } = options
-	const isOwn = (thread: StorageThreadType, scope: TScope) =>
-		thread.resourceId === options.resourceId(scope) &&
-		(options.belongsTo?.(thread, scope) ?? true)
 	const ownThread = async (scope: TScope, threadId: string) => {
 		const thread = await memory.getThreadById({ threadId })
 
-		return thread && isOwn(thread, scope) ? thread : undefined
+		return thread?.resourceId === options.resourceId(scope) ? thread : undefined
 	}
 
 	return {
@@ -205,10 +151,7 @@ export function createThreadHandlers<TScope>(
 		 * Whether the thread is the caller's, as `createChatRoute`'s
 		 * `ownsThread` answers: `undefined` when no such thread exists yet.
 		 * A running first turn counts as the caller's when its stream is of the
-		 * caller's resource, unless `belongsTo` is set: then it stays
-		 * `undefined` until the thread is stored, so another member of a shared
-		 * resource can neither reconnect to it nor stop it (nor can its owner,
-		 * until then).
+		 * caller's resource.
 		 */
 		async ownsThread(
 			scope: TScope,
@@ -216,9 +159,7 @@ export function createThreadHandlers<TScope>(
 		): Promise<boolean | undefined> {
 			const thread = await memory.getThreadById({ threadId })
 
-			if (thread) return isOwn(thread, scope)
-
-			if (options.belongsTo) return undefined
+			if (thread) return thread.resourceId === options.resourceId(scope)
 
 			const active = await options.resumable?.resourceOf?.(threadId)
 			return active ? active === options.resourceId(scope) : undefined
@@ -300,11 +241,15 @@ export function createThreadHandlers<TScope>(
 								}
 							}
 						})
-			const messages = toUiMessages(visible.messages, options)
-			const agent = resolveLazy(options.agent)
+			const messages = toUiMessages(visible.messages)
+			const answerIds = new Set(
+				messages.flatMap((message) =>
+					message.role === 'assistant' ? [message.id] : []
+				)
+			)
 			const [ratings, pendingChanges] = await Promise.all([
-				readRatings(scope, thread, messages, visible.messages),
-				agent ? listPendingChanges(agent, key) : []
+				options.ratings?.read(scope, thread, [...answerIds]) ?? {},
+				options.agent ? listPendingChanges(options.agent, key) : []
 			])
 
 			return {
@@ -325,21 +270,17 @@ export function createThreadHandlers<TScope>(
 			if (!thread) return 'not_found'
 
 			const key = { threadId, resourceId: thread.resourceId }
-			const release = options.lock ? await options.lock(key) : async () => {}
+			const deleted = await withThreadLock(options.lock, key, () =>
+				deleteThreadEverywhere(memory, key, options.agent)
+			)
 
-			if (!release) return 'locked'
-
-			try {
-				await deleteThreadEverywhere(memory, key, resolveLazy(options.agent))
-				return 'deleted'
-			} finally {
-				await release().catch(() => {})
-			}
+			return deleted ? 'deleted' : 'locked'
 		},
 
 		/**
 		 * Rates one answer of the caller's thread, replacing their earlier rating
-		 * of it; false when the answer is not in the thread or has no trace.
+		 * of it; false when the answer is not in the thread. Throws without a
+		 * `ratings` store.
 		 */
 		async rate(
 			scope: TScope,
@@ -355,149 +296,21 @@ export function createThreadHandlers<TScope>(
 				? await findAnswers(memory, input.threadId, [input.messageId])
 				: []
 
-			if (thread && answer && options.ratings) {
-				await options.ratings.write(scope, thread, {
-					messageId: input.messageId,
-					rating: input.rating,
-					...(input.reason && { reason: input.reason })
-				})
+			if (!thread || !answer) return false
 
-				return true
-			}
-
-			const traceId = answer && readTraceId(answer)
-
-			if (!traceId) return false
-
-			const mastra = requireMastra(resolveLazy(options.mastra))
-			const userId = options.userId(scope)
-			const earlier = await listThumbs(mastra, traceId, userId)
-			const store = await mastra.getStorage()?.getStore('observability')
-
-			if (earlier.length > 0 && store) {
-				await store.deleteFeedback({
-					feedbackIds: earlier.map((thumbs) => thumbs.feedbackId)
-				})
-			}
-
-			invariant(
-				mastra.observability.addFeedback,
-				() => new Error('The Mastra observability cannot record feedback.')
+			const ratings = must(
+				options.ratings,
+				() => new Error('Rating answers needs a `ratings` store.')
 			)
 
-			await mastra.observability.addFeedback({
-				traceId,
-				feedback: {
-					feedbackSource: USER_SOURCE,
-					feedbackType: THUMBS,
-					value: RATING_VALUES[input.rating],
-					...(input.reason && { comment: input.reason }),
-					feedbackUserId: userId
-				}
+			await ratings.write(scope, thread, {
+				messageId: input.messageId,
+				rating: input.rating,
+				...(input.reason && { reason: input.reason })
 			})
-			// Feedback is exported in batches; without the flush a rating read right after is missing.
-			await mastra.observability.flush()
 
 			return true
 		}
-	}
-
-	async function readRatings(
-		scope: TScope,
-		thread: StorageThreadType,
-		messages: readonly UIMessage[],
-		stored: readonly MastraDBMessage[]
-	): Promise<Readonly<Record<string, AnswerRating>>> {
-		const answerIds = new Set(
-			messages.flatMap((message) =>
-				message.role === 'assistant' ? [message.id] : []
-			)
-		)
-
-		if (options.ratings) {
-			return options.ratings.read(scope, thread, [...answerIds])
-		}
-
-		const mastra = resolveLazy(options.mastra)
-		if (!mastra) return {}
-
-		const tracedAnswers = stored.flatMap((message) => {
-			const traceId = readTraceId(message)
-			return answerIds.has(message.id) && traceId
-				? [{ messageId: message.id, traceId, createdAt: message.createdAt }]
-				: []
-		})
-		if (tracedAnswers.length === 0) return {}
-
-		const userId = options.userId(scope)
-		const toRating = (
-			record: { value: number; comment: string | undefined } | undefined
-		): AnswerRating | undefined => {
-			const rating =
-				record?.value === RATING_VALUES.up
-					? 'up'
-					: record?.value === RATING_VALUES.down
-						? 'down'
-						: undefined
-			return rating ? { rating, reason: record?.comment } : undefined
-		}
-
-		// Batch-read all thumbs by this user since the oldest answer on this page
-		// in one query instead of N+1 per-message queries.
-		if (tracedAnswers.length > 1) {
-			const store = await mastra.getStorage()?.getStore('observability')
-			if (store) {
-				let oldestTime = tracedAnswers[0]!.createdAt.getTime()
-				for (const item of tracedAnswers) {
-					const time = item.createdAt.getTime()
-					if (time < oldestTime) oldestTime = time
-				}
-				const batch = await store.listFeedback({
-					filters: {
-						feedbackUserId: userId,
-						feedbackSource: USER_SOURCE,
-						feedbackType: THUMBS,
-						timestamp: { start: new Date(oldestTime) }
-					},
-					pagination: { page: 0, perPage: BATCH_THUMBS_PER_READ },
-					orderBy: { field: 'timestamp', direction: 'DESC' }
-				})
-				const byTrace = new Map<
-					string,
-					{ value: number; comment: string | undefined }
-				>()
-				for (const record of batch.feedback) {
-					if (
-						record.feedbackId &&
-						record.traceId &&
-						!byTrace.has(record.traceId)
-					) {
-						byTrace.set(record.traceId, {
-							value: Number(record.value),
-							comment: record.comment ?? undefined
-						})
-					}
-				}
-				if (!batch.pagination?.hasMore) {
-					const entries = tracedAnswers.flatMap(({ messageId, traceId }) => {
-						const rating = toRating(byTrace.get(traceId))
-						return rating ? ([[messageId, rating]] as const) : []
-					})
-					return Object.fromEntries(entries)
-				}
-			}
-		}
-
-		const ratings = await Promise.all(
-			tracedAnswers.map(async ({ messageId, traceId }) => {
-				const [newest] = await listThumbs(mastra, traceId, userId)
-				const rating = toRating(newest)
-
-				return rating && ([messageId, rating] as const)
-			})
-		)
-
-		return Object.fromEntries(compact(ratings))
 	}
 }
 
@@ -523,10 +336,8 @@ export async function deleteThreadEverywhere(
 	if (runs.length > 0) {
 		const workflows = await memory.storage.getStore('workflows')
 
-		for (const runId of runs) {
-			for (const workflowName of AGENT_RUN_WORKFLOWS) {
-				await workflows?.deleteWorkflowRunById({ runId, workflowName })
-			}
+		if (workflows) {
+			for (const runId of runs) await deleteAgentRun(workflows, runId)
 		}
 	}
 
@@ -569,55 +380,41 @@ export async function deleteResourceThreads(input: {
 	return deleted
 }
 
+/** Threads `sweepOldThreads` reads per round. */
+const SWEEP_BATCH_SIZE = 200
+
 /**
  * Deletes every thread untouched since `olderThan` with everything tied to
- * it, in rounds of `batchSize`, oldest first: every expired thread sits ahead
- * of every live one. One failing thread does not stop the sweep; the next run
- * retries it. Returns how many were deleted and how many failed.
+ * it, in rounds, oldest first: every expired thread sits ahead of every live
+ * one. One failing thread does not stop the sweep; the next run retries it.
+ * Returns how many were deleted and how many failed.
  */
 export async function sweepOldThreads(input: {
 	readonly memory: MastraMemory
 	readonly olderThan: Date
-	readonly batchSize?: number
-	/** Only threads this accepts, such as one agent's thread id prefix. */
-	readonly filter?: (thread: StorageThreadType) => boolean
 	readonly agent?: Agent
 	readonly onError?: (error: unknown, threadId: string) => void
 }): Promise<{ readonly deleted: number; readonly failed: number }> {
-	const batchSize = input.batchSize ?? 200
 	let deleted = 0
-	let failed = 0
-	// Expired threads that stay (filtered out or failing) sit at the front of the
-	// `updatedAt ASC` order; advance `page` past them with a fixed `batchSize`
-	// so scanning never grows O(N^2) in shared databases.
-	let kept = 0
-	const skippedIds = new Set<string>()
+	// Threads that failed stay at the front of the `updatedAt ASC` order; the
+	// next round's page starts past them, so scanning never grows O(N^2).
+	const failed = new Set<string>()
 
 	for (;;) {
-		const page = Math.floor(kept / batchSize)
-		const offsetInPage = kept - page * batchSize
+		const page = Math.floor(failed.size / SWEEP_BATCH_SIZE)
 		const { threads } = await input.memory.listThreads({
 			page,
-			perPage: batchSize,
+			perPage: SWEEP_BATCH_SIZE,
 			orderBy: { field: 'updatedAt', direction: 'ASC' }
 		})
 		const expired = threads.filter(
 			(thread) => thread.updatedAt < input.olderThan
 		)
+		const failedBefore = failed.size
 		let deletedThisRound = 0
-		let skippedThisRound = 0
 
-		for (const thread of expired.slice(offsetInPage)) {
-			if (skippedIds.has(thread.id)) {
-				continue
-			}
-
-			if (!(input.filter?.(thread) ?? true)) {
-				skippedIds.add(thread.id)
-				kept += 1
-				skippedThisRound += 1
-				continue
-			}
+		for (const thread of expired.slice(failed.size - page * SWEEP_BATCH_SIZE)) {
+			if (failed.has(thread.id)) continue
 
 			try {
 				await deleteThreadEverywhere(
@@ -627,27 +424,24 @@ export async function sweepOldThreads(input: {
 				)
 				deletedThisRound += 1
 			} catch (error) {
-				failed += 1
-				skippedIds.add(thread.id)
-				kept += 1
-				skippedThisRound += 1
+				failed.add(thread.id)
 				input.onError?.(error, thread.id)
 			}
 		}
 
 		deleted += deletedThisRound
 
-		// Done when we hit a live thread, reached the last page, or made no progress.
+		// Done at a live thread, at the last page, or after a round that did nothing.
 		if (
 			expired.length < threads.length ||
-			threads.length < batchSize ||
-			(deletedThisRound === 0 && skippedThisRound === 0)
+			threads.length < SWEEP_BATCH_SIZE ||
+			(deletedThisRound === 0 && failed.size === failedBefore)
 		) {
 			break
 		}
 	}
 
-	return { deleted, failed }
+	return { deleted, failed: failed.size }
 }
 
 /** A suspended agent run a sweep found. */
@@ -675,9 +469,6 @@ export async function sweepAbandonedRuns(
 		  }
 	) & {
 		readonly olderThan: Date
-		readonly pageSize?: number
-		/** Concurrent deletions (default 5). */
-		readonly concurrency?: number
 		/** Which runs to sweep, such as only the threads of one agent. Default every one. */
 		readonly filter?: (run: AbandonedRun) => boolean
 		/**
@@ -703,7 +494,7 @@ export async function sweepAbandonedRuns(
 
 	if (!workflows) return 0
 
-	const perPage = input.pageSize ?? 100
+	const perPage = 100
 	const abandoned: AbandonedRun[] = []
 
 	for (let page = 0; ; page++) {
@@ -727,49 +518,23 @@ export async function sweepAbandonedRuns(
 
 	if (input.dryRun) return abandoned.length
 
+	const { lock } = input
 	const withLock =
 		input.withLock ??
-		(input.lock
-			? async (run: AbandonedRun, remove: () => Promise<void>) => {
-					if (!run.threadId) {
-						await remove()
-						return true
-					}
-					const release = await input.lock!({ threadId: run.threadId })
-					if (!release) return false
-					try {
-						await remove()
-					} finally {
-						await release()
-					}
-					return true
-				}
-			: undefined)
-
+		((run: AbandonedRun, remove: () => Promise<void>) =>
+			lock && run.threadId
+				? withThreadLock(lock, { threadId: run.threadId }, remove)
+				: remove().then(() => true))
 	let deleted = 0
 
 	await pMap(
 		abandoned,
 		async (run) => {
-			const remove = async () => {
-				await Promise.all(
-					AGENT_RUN_WORKFLOWS.map((workflowName) =>
-						workflows.deleteWorkflowRunById({
-							runId: run.runId,
-							workflowName
-						})
-					)
-				)
-			}
-
-			if (withLock) {
-				if (await withLock(run, remove)) deleted += 1
-			} else {
-				await remove()
+			if (await withLock(run, () => deleteAgentRun(workflows, run.runId))) {
 				deleted += 1
 			}
 		},
-		{ concurrency: input.concurrency ?? 5 }
+		{ concurrency: 5 }
 	)
 
 	return deleted
@@ -799,15 +564,11 @@ function parseSnapshot(
 	return parsed.ok ? parsed.data : undefined
 }
 
-function toUiMessages(
-	messages: MastraDBMessage[],
-	options: ResumePointOptions
-): UIMessage[] {
+function toUiMessages(messages: MastraDBMessage[]): UIMessage[] {
 	return joinResumedAnswers(
 		(toAISdkMessages(messages, { version: 'v7' }) as unknown as UIMessage[])
 			.map(toUserFacingMessage)
-			.filter((message) => message.parts.length > 0),
-		options.isResumePoint ? { isResumePoint: options.isResumePoint } : {}
+			.filter((message) => message.parts.length > 0)
 	)
 }
 
@@ -827,47 +588,37 @@ async function findAnswers(
 	)
 }
 
-/** Mastra stores the run's trace id in the assistant message's content metadata. */
-function readTraceId(message: MastraDBMessage): string | undefined {
-	const traceId = message.content.metadata?.traceId
+/**
+ * Runs `work` under the thread lock, or right away without one; false when a
+ * turn holds the thread. A failed release is left to the lock's expiry.
+ */
+async function withThreadLock<TKey extends { readonly threadId: string }>(
+	lock: ((key: TKey) => Promise<(() => Promise<void>) | null>) | undefined,
+	key: TKey,
+	work: () => Promise<void>
+): Promise<boolean> {
+	const release = lock ? await lock(key) : async () => {}
 
-	return typeof traceId === 'string' ? traceId : undefined
+	if (!release) return false
+
+	try {
+		await work()
+	} finally {
+		await release().catch(() => {})
+	}
+
+	return true
 }
 
-async function listThumbs(mastra: Mastra, traceId: string, userId: string) {
-	const store = must(
-		await mastra.getStorage()?.getStore('observability'),
-		() => new Error('The Mastra instance has no observability storage.')
-	)
-
-	const { feedback } = await store.listFeedback({
-		filters: {
-			traceId,
-			feedbackUserId: userId,
-			feedbackSource: USER_SOURCE,
-			feedbackType: THUMBS
-		},
-		pagination: { page: 0, perPage: THUMBS_PER_READ },
-		orderBy: { field: 'timestamp', direction: 'DESC' }
-	})
-
-	return feedback.flatMap((record) =>
-		record.feedbackId
-			? [
-					{
-						feedbackId: record.feedbackId,
-						value: Number(record.value),
-						comment: record.comment ?? undefined
-					}
-				]
-			: []
-	)
-}
-
-function requireMastra(mastra: Mastra | undefined): Mastra {
-	return must(
-		mastra,
-		() => new Error('Rating answers needs the Mastra instance.')
+/** Deletes an agent run's snapshots: its loop and its execution. */
+async function deleteAgentRun(
+	workflows: WorkflowsStorage,
+	runId: string
+): Promise<void> {
+	await Promise.all(
+		AGENT_RUN_WORKFLOWS.map((workflowName) =>
+			workflows.deleteWorkflowRunById({ runId, workflowName })
+		)
 	)
 }
 

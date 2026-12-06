@@ -14,6 +14,97 @@ bun pm ls --all | grep -E " (@mastra/core|zod|ai)@" | sed -E 's/^[^@a-z]*//' | s
 
 Each name must appear on one line. With npm, `npm ls @mastra/core zod ai` shows the same and which package pulled in a second copy. Fix a duplicate by moving your own dependency into the range in better-mastra's `peerDependencies`.
 
+## 0.14.0
+
+A cleanup release: unused exports and options are gone, and each subpath's `index.ts` now lists what it exports, so internal helpers no longer leak. No union gained a value. Nothing to wire. If your code uses none of the names below, upgrading needs no change; run your typecheck, which finds every one that is left.
+
+### Removed exports and options
+
+Where a line names no replacement, there is none: nothing used it.
+
+**`better-mastra` (root)**
+- `pgStorage`, `libsqlStorage`, `MastraStorage`, `PgStorageOptions`: import them from `better-mastra/pg` and `better-mastra/libsql`, where `pgStorage` and `libsqlStorage` are synchronous (drop the `await`).
+- `BoundedPromiseCache`, `BoundedPromiseCacheOptions`: import `BoundedPromiseCache` from `better-mastra/embeddings`.
+- `shutdown({ drainTimeout })`, `createMemory({ blockAfter, maxRetries })`. Observer and Reflector still never retry; pass `options.observationalMemory` to change them.
+
+**`better-mastra/models`**
+- `createLlmRegistry({ openRouterRouting })`: pass `routes: { openrouter: openRouterRoute({ apiKey, routing }) }` (`openRouterRoute` from `better-mastra/openrouter`).
+- `AnthropicRouteOptions`, `OpenAiRouteOptions`: the routes were never reachable with options.
+- No longer exported (still used inside): `parseModelId` (use `registry.parseModelId`), `ParsedModelId`, `defaultModelRoute`, `BUILT_IN_ROUTES`, `ESTIMATED_MODEL_PRICING`, `estimateModelCostUsd` (use `registry.cost`), `ModelPricing`, `ModelRates`, `LlmUsageTotals`, `LlmCost`, `LlmCostInput`, `reportedCost`, `LlmKeys`, `LlmRegistryOptions`, `ResolvedLlm`, `ResolveLlmOptions`, `VertexKeys`, `AiBillingError`, `toAiBillingError`, `anthropicSafeZodSchema`, `defaultOpenRouterRouting`, `withModelBatching`, `isBatchingModelCalls`, `BatchUnanswered`, `LlmMode` (use `withLlmMode`), `stripReasoningFromPrompt`, `dropTrailingAssistantPrefill`, `isPrefillError`.
+
+**`better-mastra/pg`**: `pgStorage({ statementTimeoutMs })`; pass your own `pool` with `statement_timeout`.
+
+**`better-mastra/embeddings`**: `embedder.clearCache`, `queryEmbeddingCacheKey`, `EmbeddingProviderOptions`, `EmbedManyOptions`, `EmbedQueryOptions`, `EmbedManyVector`.
+
+**`better-mastra/turn`**
+- `ChatTurnPlan` `cacheTtl`, `promptCacheKey`, `promptCacheRetention`, `toolCallConcurrency`; `createChatAgent` `maxProcessorRetries`, `toolCallsPerStep`, `compactToolSchemas`, `prefillErrorHandler`, `toolCallConcurrency`. The defaults are now fixed: 5-minute cache markers, 2 processor retries, 3 tool calls per step, compacted schemas, Mastra's `PrefillErrorHandler`, `{ limit: 10, strategy: 'called' }`. An OpenAI prompt-cache key goes in the plan's `providerOptions`: `{ openai: { promptCacheKey, promptCacheRetention } }`.
+- `runChatTurn` `replySuggestions.holdFinish` and `replySuggestions.timeoutMs` (replies follow `finish` and time out after 6 s); `createReplySuggestionsAgent({ providerOptions })`.
+- `createThreadHandlers` `mastra`, `belongsTo`, `isResumePoint`, and a lazy getter for `agent`. Ratings come only from `ratings` (an `AnswerRatingStore`): without one, `get` shows none and `rate` throws. `userId` is no longer read and is deprecated; drop it.
+- `sweepOldThreads` `batchSize`, `filter`; `sweepAbandonedRuns` `pageSize`, `concurrency`.
+- `defineRequestContext(...).create(values, threadKey)`: the `threadKey` argument; `runChatTurn` sets Mastra's thread and resource keys.
+- `ownsThread` (use `createThreadHandlers(...).ownsThread`), `chatTurnStages` (`ChatTurnStage` stays), `SSE_HEARTBEAT_MS`, `CACHE_MARKER_1H`, `cacheMarkerFor`, `markConversationForCache`, `withCacheControl`, `PromptCacheTtl`, `refused`, `chatRefusal`, `parseChatTurnBody` (use `createChatRoute`'s `bodySchema`), `createTurnObserver`, `TurnObserver`, `toUserFacingStream`, `UserFacingStreamHandlers`, `persistThreadMetadata`, `deriveThreadTitle`, `stableInstructionBlocks`, `MAX_CACHED_INSTRUCTION_BLOCKS`, `measureToolSchemas`, `classifyTurnChanges`, `moveOnFromWaitingChanges`, `TurnChanges`, `sendReplySuggestions`, `ToolCallBudgetStop`, `TurnSignals`, `RetryBeforeAnswerText`.
+- Protocol names no longer re-exported from `/turn`; import them from `better-mastra/protocol`: `ANSWER_COMPLETE_PART`, `APPROVAL_ID_SEPARATOR`, `REPLY_SUGGESTIONS_PART`, `USER_MESSAGE_PART`, `isUserFacingPart`, `toUserFacingMessage`, `toReplySuggestions`, `chatErrorCodes`, `chatErrorStatuses`, `chatResumeSchema`, `chatTurnBodySchema`, `uiMessageSchema`, `defineChatErrors`, `ChatErrorCode`, `ChatErrorRefusal`, `ChatErrors`, `ChatTurnBodyInput`. `TOOL_CALL_BUDGET_STOP_REASON`, `turnOutcomes` and `TurnOutcome` stay on `/turn`.
+
+**`better-mastra/hono`**: `createChatRoute` `parseBody` (pass `bodySchema`) and `heartbeatMs` (fixed at 15 s); `ChatRouteBaseOptions` and `ChatRouteSchemaOptions` (use `ChatRouteOptions`); `ResumableStreams` (import it from `better-mastra/resumable`).
+
+**`better-mastra/resumable`**
+- `ioRedis` (use `bunRedis`, `upstashRedis`, or your own `ResumableRedis`), `ThreadLockRedis` (`createThreadLock` takes any adapter), `ThreadLockLogger` (use `ResumableLogger`), `toEmbeddingCache`, `replayPrefixOf`.
+- `ResumableRedis` and `UpstashRedisLike` lose `set`, `del` and `pexpire`; `eval` is required. Only a hand-written adapter notices.
+- `createResumableStreams` has no default locator: with `redis`, pass a `locator` (or use `createChatCoordinator`). Without Redis nothing changes.
+- Options now fixed: `graceMs` (30 s), `maxBufferBytes` (2 MB), `spillFlushMs` (50 ms), `idleTimeoutMs` (10 s), `commandTimeoutMs` (2 s), `stopTimeoutMs` (5 s), `replicaId`; the coordinator's `ttlMs` alias (use `locatorTtlMs`); `createThreadLock` `ttlMs` (30 s) and `commandTimeoutMs`; `upstashRedis(client, { pollMs })`.
+
+**`better-mastra/usage`**: `admitUserRequest({ redis })` takes a client with a raw `send` (Bun's `RedisClient`, hanzio's `createManagedRedis`) or `runScript`; an adapter with only `eval` is no longer accepted.
+
+**`better-mastra/analytics`**: `posthogGenerations` and `capture.batch` (send each `toAiGenerationEvent(...)` with `capture`); `POSTHOG_US_HOST`, `CONTENT_SPAN_ATTRIBUTES`; `StripContentProcessor({ attributes })`.
+
+**`better-mastra/tools`**
+- `defineTool` `change`, `manifest`, `meta` (and `DefinedTool.manifest`, `DefinedTool.meta`, the `TMeta` type parameter), `maxModelOutputChars` (shorten the text in `toModelOutput`), `maxArrayItems` (use `toolInputSchema(schema, { maxArrayItems })`), and `stringChecks` (here, on `toolInputSchema` and on `jsonSchemaInput`; schemas are always compacted).
+- The undo kit: `undoTarget`, `tallyUndo`, `ToolChange`, `ToolChangeCall`, `UndoOutcome`, `UndoTally`, `NO_UNDO`, `CHANGE_UNREAD_SENTENCE`.
+- `createDeferredToolSupport` (use `deferredTool` and `deferredToolSearch` on Anthropic, Mastra's `ToolSearchProcessor` elsewhere) and `deferredToolSearch`'s `anthropicToolReferences` (always on, as it defaulted).
+- The page-action dispatcher: `createClientActionDispatcherTool`, `formatClientActionsSignal`, `CLIENT_ACTION_DISPATCHER_TOOL`. Register each client action under its own name.
+- `truncateModelOutput`, `compactJsonSchema`, `compactTool`, `compactToolInputSchema`, `withHiddenInputs`, `defineToolManifest`, `buildToolManifest`'s `kind` option; `ClientToolDef` and `clientToolDefSchema` (import them from `better-mastra/protocol`).
+- `better-mastra-tool-manifest --preload` (run it as `bun --preload <file> …`) and factory or static-manifest exports (export an array of `defineTool` results). The generated file is unchanged.
+
+**`better-mastra/client`**
+- `createChatSession` `errors` (pass `classifyError: createChatErrorClassifier(errors)`), `clientActionDispatcher`, `resumeRetryDelayMs`, `onData`, `generateId`; `runClientAction`'s fourth argument.
+- `createChatSessions(create, { maxSessions })`: the second argument; the bound stays at 50.
+- `createChatFetch` `retry` and `onErrorResponse` (`headers`, `delay` and `onUnauthorized` stay).
+- `ScreenContextStack.focusNone`; `configureSafeMarkdownIt`, `MarkdownItLike`, `SafeMarkdownOptions`; `throttleSubscribe`.
+- Internal helpers no longer exported: `pendingApproval` (read `view.pendingApproval` from `readTurnView`), `CHAT_CONNECT_RETRY_DELAY_MS`, `CHAT_DRAINING_RETRY_DELAY_MS`, `HeadersInit`, `ChatConnectionLostError`, `isTransientNetworkError`, `classifyChatError`, `readErrorResponse`, `isConnectionLost`, `DEFAULT_CHAT_THROTTLE_MS`, `throttleChatSubscribe`, the four `CLIENT_ACTION_*` messages, `toClientToolDefs`, `STRANDED_TOOL_ERROR`, `currentUserTurn`, `isToolResultPart`, `mergeThreadMessages`, `findStrandedToolCalls`, `countShownParts`, `readUserMessage`, `readReplySuggestions`, `SUSPENDED_PART_TYPE`, `MAX_FADING_WORDS`, `nextRevealLength`, `createWordFadeTracker`, `splitWordTokens`, `WordFadeTracker`, `WordToken`, `isSafeUrl`, `CHAT_FOLLOW_UP_BUDGET`, `reduceChatTurn`, `ChatTurnEvent`, `ChatTurnEffect`, `ChatTurnTransition`, `ChatUserTurn`. `ObservableChat` and `ChatSnapshot` are type-only exports.
+- Protocol names no longer re-exported from `/client`; import them from `better-mastra/protocol`: `chatErrorCodes`, `chatErrorStatuses`, `ChatErrorCode`, `ChatErrorRefusal`, `turnOutcomes`, `TurnOutcome`, `ANSWER_COMPLETE_PART`, `USER_MESSAGE_PART`, `REPLY_SUGGESTION_MAX_LENGTH`, `toReplySuggestions`, `APPROVAL_ID_SEPARATOR`, `CLIENT_ACTION_DISPATCHER_TOOL`.
+
+**`better-mastra/react` and `better-mastra/vue`**: `ToolParts`, `ToolPartsProps`, `CardComponents`, `FoldsToolParts` (fold with `createCardRegistry(...).fold(parts, view)` or `foldToolParts` and draw the groups yourself); Vue's `useWordReveal` (React's stays); `useScreenContext`'s `enabled` option.
+
+**`better-mastra/react/markdown`**: `StreamingMarkdown`'s `onLinkPress` and `markdownit` props, and `withAlpha`.
+
+**`better-mastra/dictation`, `/dictation/react`, `/dictation/vue`, `/dictation/server`**
+- `useDictation`, `useDictationText`, `DictationTranscriptChannel` (use `useDictationField`); `UseDictationOptions` is now `DictationFieldOptions`; `useDictationField`'s `transcript` (React) and `text` (Vue) results and its `onDictated`, `onEnd` and `onTranscript` options.
+- From `/dictation`, only the adapters (`appStateLifecycle`, `audioApiMicrophone`, `mediaRecorderMicrophone`, `webSocketFactory`) and the `DictationAudio`, `DictationMicrophone`, `DictationOptions` and `DictationSocketFactory` types stay. `webSocketFactory({ WebSocket })` and `mediaRecorderMicrophone({ audio, stopTimeoutMs })` lose those options.
+- `/dictation/server`: `sonioxEndpoints`, `SONIOX_DEFAULT_MODEL`, and `issueSonioxTemporaryKey`'s `fetch`, `timeoutMs`, `signal`, `expiresInSeconds` and `maxSessionDurationSeconds` (fixed at the global fetch, 5 s, 60 s and 600 s).
+
+**`better-mastra/evals`**
+- `createChecksScorer`, `createNoToolErrorsScorer`, `createCalledToolScorer` (score `readRunOutput(output).failedCalls` or `.calledTools`), `createExperimentTask`, `ExperimentTaskArgs`, `PreparedExperimentRun` (write the task and pass `toolMockOptions(matcher)` to `agent.generate`), `replayRecordedTools`, `RecordedToolRead`, `readRunToolCalls` (use `readRunOutput`), `toDatasetItem`, `caseOfRun`, `scoreLabels`, `toEvalToolCall`, `clip`.
+- `EVAL_DRY_RUN_KEY`, `isEvalDryRun`, `withEvalDryRun` and `runEvalCase({ dryRunKey })`: use `isDryRun` and `markDryRun` from `better-mastra/tools`, which read the same key.
+- `runEvalCase` `maxResubmits` and `timeoutMs` (8 round trips, 120 s), `cleanup` as a function (pass the memory, or any `{ deleteThread }`), and a `runTurn` that returns a bare stream (return the `ChatTurnResult`); `EvalTurnResult`, `EvalTurnRunner`; `EvalTurnInput.resuming` and `.testCase`.
+- `EvalCase.tags` and the CLI's `--tag` and `--output` (reports go to the config's `outputDir`).
+- No longer exported (the CLI uses them): `runEvalSuite`, `selectCases`, `formatReport`, `compareReports`, `summarize`, `caseMark`, `EvalSummary`.
+
+**`better-mastra/mcp-relay`**: `McpRelay.ownsTool` is required; only a hand-written `McpRelay` notices.
+
+### Default behaviour changes
+
+- **A very short turn that ends before its stream is registered on Redis leaves no locator.** `createChatCoordinator` wrote `grace|<locator>` over the thread's lock key unconditionally in that case, which could overwrite the next turn's lock and let two turns run on one thread. It now writes nothing, so a reconnect from another replica to that finished turn answers 204 instead of replaying it. A reconnect on the same replica still replays.
+- **`createThreadLock` runs on the coordinator's scripts.** Its Redis key, value (a bare token), 30 s TTL and release are unchanged, so replicas on 0.13 and 0.14 share locks during a rolling deploy.
+- **The session no longer unwraps a `run_page_action` call.** A client action registered under that name now runs as itself.
+- **`sweepAbandonedRuns` keeps going when releasing a lock fails** after it deleted a run, instead of failing the sweep.
+- **A query embedding cached in the JSON format of 0.10 and earlier reads as a miss** and is embedded again once. Values written since 0.11 (`f32:`) read as before.
+- **`createChatAgent` always adds Mastra's `PrefillErrorHandler`.** If you also pass one in `errorProcessors`, remove yours.
+
+### Check afterwards
+
+- `bun run typecheck` (or `tsc`) passes. A missing export is listed above with its replacement.
+- A reconnect to a running turn from another replica still streams it, and Stop still stops it.
+
 ## 0.13.0
 
 No export was removed or renamed, and no existing union requires new switch cases.
@@ -33,7 +124,7 @@ No export was removed or renamed, and no existing union requires new switch case
   registry.fold(parts, { ...view, messageId: message.id, last })
   ```
 
-  `<ToolParts>` takes the same as props, in Vue and React: pass `changeMarks`, `messageId` and `latestAssistantId` beside `busy` and `waiting`. In an older answer, `fold` keeps each group's `working` false. Check afterwards: send a message after an answer that was cut off mid-call. The old call reads `failed`, and the new answer's calls still read `running`.
+  In an older answer, `fold` keeps each group's `working` false. Check afterwards: send a message after an answer that was cut off mid-call. The old call reads `failed`, and the new answer's calls still read `running`.
 - **`foldToolParts(parts, { isStep, ...view, last })`** (`better-mastra/client`) is `registry.fold` for an app without a card registry. It replaces a hand-written grouping of step parts and its `working`/`failed` summary. Its groups are `{ kind: 'part', part }` and `{ kind: 'steps', parts, working, failed }`, keyed by the first part's tool call id.
 - **`admitUserRequest({ redis })` takes Bun's `RedisClient`** (or anything with a raw `send(command, args)`, such as hanzio's `createManagedRedis`) and sends its script by SHA itself. It replaces the `createLuaScript` glue around `runScript`:
 
@@ -74,205 +165,6 @@ No export was removed or renamed, and no existing union requires new switch case
 ### Type changes
 
 - **`createEmbedder` options.** Options typed `Parameters<typeof createEmbedder>[0]` and passed to `createEmbedder<TContext>(…)` stop typechecking, because they may now hold `onRejectedInput`. Type them `EmbedderOptions<TContext>` instead.
-
-### Worth adopting
-
-- **Eval adapters in `runEvalCase`.** Replace a hand-written `cost` closure, the usage remap, the refusal check and the cleanup `.catch`:
-
-  ```ts
-  runEvalCase({
-  	cost: llms.cost, // the registry's `cost`, as it is
-  	cleanup: memory, // a failed delete is swallowed
-  	runTurn: async ({ reportUsage, ...input }) =>
-  		runMyChatTurn(/* … */, {
-  			sinks: { usage: (event) => reportUsage(toEvalUsage(event)) }
-  		}) // a ChatTurnResult as it is; a refusal fails the turn with its code
-  })
-  ```
-
-  `toEvalUsage` takes the library's usage event (`totalUsage`, `steps`). If your `sinks.usage` hands on your own record instead, pass it the library's event, or keep that one mapping.
-- **`caseJudge(judge, { buckets, context? })`** from `better-mastra/evals` builds the judge's task from the bucket prose, the expected tools and `expect.expectations`, which nothing read before: `judge: caseJudge(myJudge, { buckets, context: (testCase) => ({ organizationId: … }) })`. It replaces a hand-written task builder and judge wrapper in `evals.config.ts`. `caseTask` builds the same task for a judge called by hand.
-- **Thread wire schemas** in `better-mastra/protocol`: `listThreadsInputSchema`, `getThreadInputSchema`, `deleteThreadInputSchema`, `threadSummarySchema` and `pendingChangeSchema`. They replace hand-written list, get and delete inputs and a zod copy of `PendingChange`. Narrow the id with `.extend({ threadId: z.uuid() })`, change the `perPage` default with `.extend({ perPage: listThreadsInputSchema.shape.perPage.unwrap().default(30) })`, and keep a non-null title with `threadSummarySchema.extend({ title: z.string() })`.
-- **`createChatRoute({ bodySchema })`** in `better-mastra/hono` replaces `parseBody: (json) => parseChatTurnBody(mySchema, json)`. Type such options `ChatRouteSchemaOptions`; `ChatRouteOptions` stays the interface with `parseBody`, so an app's options interface that extends it still compiles.
-- **`threads.ownsThread(scope, threadId)`** on `createThreadHandlers({ resumable, … })` replaces the route's own `ownsThread({ memory, threadId, resumable, resourceId: … })`, so the caller-to-resource mapping lives in one place less: `ownsThread: (threadId, caller) => threads.ownsThread(scopeOf(caller), threadId)`. With `belongsTo`, a first turn still running before its thread is stored answers `undefined` (reconnect 204, stop `{ stopped: false }`) to every caller, its author too, because the live stream knows the resource and not who started it: on a resource several people share, another member must not reach it. Without `belongsTo` the stream's resource decides, as before.
-- **`deleteResourceThreads({ memory, resourceId, agent })`** in `better-mastra/turn` replaces a list-and-delete loop over a person's or an organization's threads. Pass the agent: a loop that calls plain `memory.deleteThread` leaves suspended-run snapshots, which can quote user data, behind. A delete that fails partway leaves the thread listed, so running it again finishes the purge.
-- **`sweepAbandonedRuns({ memory, olderThan, lock })`** replaces the `getStore('workflows')` lookup and a hand-written `withLock`.
-- **`clientActionToolSet(clientTools, { serverTools })`** in `better-mastra/tools` gives page actions their tiers (`'approval'` or `'page'`) and the approval list, and drops a page action whose name shadows a server tool.
-- **`toToolName` is typed**: `toToolName('analytics.query')` is `'analytics_query'`, so a hand-typed wire-name helper can go. `ToolTier` now names `'write'` beside `'read'` and `'approval'`.
-- **`llms.cost` takes `readStreamTextUsage(event.totalUsage)` as it is.** Delete a `{ cachedInputTokens: usage.cacheReadTokens, cacheWriteTokens }` remap before it.
-
-The chat-panel helpers below replace state that chat clients derived by hand from the session. Keep only the sentences and the markup.
-
-- **`readTurnView` / `view` and `respondToApproval`** (`better-mastra/client`; `view` on Vue `useChatSession` and `useChatThread`, React `useChatSession`). Replaces the derived state of a turn wrapper: an `isWorking` flag, the queued text, a "stopped at the tool budget" check, "is this the newest answer", `respondToApproval`, the "Thinking…" list status, a lookup of the pending approval's input, and the switch from a failed turn to a message. `respondToApproval(approvalId, approved, reason?)` takes the id of the approval the dialog showed and returns false, sending nothing, when the view no longer shows it, so pass `view.pendingApproval.approvalId` from the moment the dialog opened. Show a `server-error`'s `message` as it is: it is only ever the sentence the server's stream ended with. Pass a check for a part you draw as progress (such as an activity list) as `showsProgress`. A Vue client that still switches threads by hand moves to `useChatThread` (0.11.0) at the same time.
-- **`useChatComposer`** (`better-mastra/vue`, `better-mastra/react`). Replaces a `watch(restoredDraft)`, `onSubmit` and `canSend`. A client that never read `restoredDraft` lost a message the turn handed back; the composer puts it back when the field is empty. Text now queues while a turn runs, where a client that disabled Send for the whole turn did not.
-- **`toolPartStatus` and `fold(parts, { busy, waiting, last })`** (`better-mastra/client`). Replaces a hand-written part state and the `working`/`failed` summary of a group of tool steps. A card that treats `input-available` as running shows a spinner for ever on a call the turn never ran (the 0.10.0 check); `toolPartStatus` reads it as `failed` once the turn is no longer busy, and as `waiting` while it waits for the user. Pass the view (`toolPartStatus(part, view)`), not only `{ busy, waiting }`: it carries `changeMarks`, so an approval the server no longer has reads `failed` instead of `waiting`.
-- **`describeToolInput`** (`better-mastra/client`) flattens an approval's input to `{ key, value }` lines, clipped, with `omit` for keys like `request_id`. A list of text or numbers reads `a, b`; other lists and objects read as JSON.
-- **`humanizeToolName`** (`better-mastra/client`) turns `docs_search` into "Search docs" with `{ namespaceSeparator: '_' }`, keeps the names in `withoutNamespace` as they are, and without options only splits camelCase and underscores.
-- **`useDictationField`** (`better-mastra/dictation/vue`, `better-mastra/dictation/react`). Replaces a dictation button's field binding: the typed prefix, the dictated tail, the cancel-on-change watch and `toggle`.
-
-**Type changes in the chat clients.** These break only code that builds the types by hand, such as test doubles:
-
-- Vue's `ChatSessionRefs` and `ChatThreadRefs`, and React's `ChatSessionState`, now require `view` and `respondToApproval`. A fixture typed as one of them adds both (`view: computed(() => readTurnView(…))` or `readTurnView(…)`, and `respondToApproval: () => false`), or is typed as a `Pick` of the fields the code under test reads.
-- `TurnView` holds `changeMarks`, and a `server-error` `TurnProblem` holds `error`. A hand-built one adds them (`new Map()`, `undefined`).
-- A `steps` item of `FoldedCards` holds `working` and `failed`. `ToolParts` still takes a `fold` of your own that leaves them out (it passes `false` and `0`), but code that types its own result as `FoldedCards` adds them.
-
-A Vue panel with all of them:
-
-```ts
-import { describeToolInput } from 'better-mastra/client'
-import { useDictationField } from 'better-mastra/dictation/vue'
-import { useChatComposer, useChatThread } from 'better-mastra/vue'
-
-const thread = useChatThread({
-	sessions,
-	threadId: () => store.activeThreadId,
-	load: (threadId) => api.getThread({ threadId }),
-	turnView: () => ({ reasoningVisible: store.showThinking })
-})
-const view = thread.view // busy, queued, problem, listStatus, thinking, pendingApproval, latestAssistantId
-const composer = useChatComposer(thread, {
-	files: () => attachments.parts.value,
-	uploading: () => attachments.isUploading.value
-})
-const dictation = useDictationField(composer.text, { locale, requestKey })
-
-function onSubmit() {
-	if (composer.submit()) attachments.reset()
-}
-
-const approvalLines = computed(() => describeToolInput(view.value.pendingApproval?.input))
-const isMessageWorking = (message: UIMessage) =>
-	view.value.busy && view.value.latestAssistantId === message.id
-```
-
-In React (and React Native), `useChatSession(session, { turnView: { reasoningVisible: false } })` returns `view` and `respondToApproval`, and `useChatComposer(state)` returns `{ text, setText, canSend, submit }`.
-
-**Embedder hardening.** `createEmbedder` from `better-mastra/embeddings` now does what an app's own RAG embedding file did around `embed` and `embedMany`: `maxInputChars` or `maxInputBytes`, `batchTokenBudget`, `onRejectedInput: { kind: 'null', retryChars }` with `isRejectedInput`, `telemetry`, `queryTimeoutMs`, `embedQuery(value, context, { budgetMs, hedgeAfterMs })` resolving `null` past the budget, `embedMany(values, context, { abortSignal })` and `hasCachedQuery(value)`. The README's Embeddings section has each one.
-
-An app that wraps `embed`/`embedMany` itself keeps its model ids, dimensions, distance thresholds and any local development embedding, and hands the rest to one embedder. Here `lib/embedding.ts` keeps its exports (`embedTexts`, `embedQuery`, `hasCachedQueryVector`), so callers and tests that spy on them don't change:
-
-```ts
-// lib/embedding.ts: an app that wrapped embed and embedMany itself
-import { createOpenAI } from '@ai-sdk/openai'
-import { createEmbedder } from 'better-mastra/embeddings'
-
-// EMBEDDING_DIMENSIONS, the model ids, relatedDistance, closeDistance,
-// currentEmbeddingModel and localEmbedding stay as they are.
-
-const QUERY_EMBEDDING_BUDGET_MS = 450
-const QUERY_HEDGE_AFTER_MS = 200
-
-function createOpenAiEmbedder(apiKey: string) {
-	return createEmbedder({
-		model: createOpenAI({ apiKey }).embeddingModel(OPENAI_MODEL),
-		providerOptions: { openai: { dimensions: EMBEDDING_DIMENSIONS } },
-		dimensions: EMBEDDING_DIMENSIONS,
-		maxInputChars: 16_000,
-		batchSize: EMBEDDING_BATCH_SIZE,
-		batchTokenBudget: { tokens: 250_000, charsPerToken: 3 },
-		concurrency: 4,
-		onRejectedInput: { kind: 'null', retryChars: 4_000 },
-		// Document text is customer data: no inputs or vectors in traces.
-		telemetry: { recordInputs: false, recordOutputs: false },
-		queryTimeoutMs: 10_000,
-		logger: createLogger({ scope: 'embedding' })
-	})
-}
-
-let embedder: ReturnType<typeof createOpenAiEmbedder> | undefined
-
-/** Read when used, as before, so tests can set the key per test. */
-function openAiEmbedder() {
-	const apiKey = getOptionalSecret('OPENAI_API_KEY')
-	if (!apiKey) return null
-	embedder ??= createOpenAiEmbedder(apiKey)
-	return embedder
-}
-
-export async function embedTexts(texts: string[], options: { signal?: AbortSignal } = {}) {
-	const openAi = openAiEmbedder()
-	if (!openAi) return { model: LOCAL_MODEL_ID, vectors: texts.map(localEmbedding) }
-	const vectors = await openAi.embedMany(texts, undefined, {
-		...(options.signal && { abortSignal: options.signal })
-	})
-	return { model: OPENAI_MODEL_ID, vectors }
-}
-
-export async function embedQuery(text: string, options: { timeoutMs?: number } = {}) {
-	const openAi = openAiEmbedder()
-	if (!openAi) return { model: LOCAL_MODEL_ID, vector: localEmbedding(text) }
-	const budgetMs = options.timeoutMs ?? QUERY_EMBEDDING_BUDGET_MS
-	const result = await openAi.embedQuery(text, undefined, {
-		budgetMs,
-		// A second request only helps a search that is still waiting when it goes out.
-		...(budgetMs > QUERY_HEDGE_AFTER_MS && { hedgeAfterMs: QUERY_HEDGE_AFTER_MS })
-	})
-	return result ? { model: OPENAI_MODEL_ID, vector: result.embedding } : null
-}
-
-export function hasCachedQueryVector(text: string) {
-	return openAiEmbedder()?.hasCachedQuery(text) ?? true
-}
-```
-
-That deletes `requestBatches`, `embedBatch`, the `queryVectors` LRU and `queryVector`, `hedgedEmbedding`, `withinBudget`, the `openAiModel` memo and the constants that became options. About 230 lines go.
-
-An app that calls `embedMany` directly for indexing, with its own input cap, batch loop, vector check and usage call, uses the embedder it already has for queries. Give the embedder the cap and a `usage` that bills by context. Query callers that register their own tokens pass no context, so nothing is counted twice:
-
-```ts
-// lib/embedding.ts: an app whose indexers called embedMany directly
-type EmbeddingContext = { organizationId: Id<'Organization'>; source: UsageSource }
-
-export const embedder = createEmbedder<EmbeddingContext>({
-	model: createOpenAI({ apiKey: getSecret('OPENAI_API_KEY') }).embedding(EMBEDDING_MODEL_ID),
-	cache: {
-		get: (key) => redis.get(key),
-		set: (key, value, ttlSeconds) => redis.setex(key, ttlSeconds, value)
-	},
-	cachePrefix: 'qemb',
-	dimensions: EMBEDDING_DIMENSIONS,
-	// Was capEmbeddingInput: a token covers at least one UTF-8 byte.
-	maxInputBytes: 8_000,
-	usage: ({ tokens, context }) => {
-		if (context) void recordEmbeddingUsage({ ...context, tokens })
-	},
-	logger
-})
-
-export function embedQuery(input: { value: string }) {
-	return embedder.embedQuery(input.value)
-}
-```
-
-```ts
-// an indexer
-import { embedder } from '../../../lib/ai/openai-embedding'
-
-function embedTexts(input: { organizationId: Id<'Organization'>; texts: string[] }) {
-	return embedder.embedMany(input.texts, {
-		organizationId: input.organizationId,
-		source: 'document-index'
-	})
-}
-```
-
-```ts
-// another indexer, in its batch loop
-const embeddings = await embedder.embedMany(
-	batch.map((entry) => entry.text),
-	{ organizationId: input.organizationId, source: 'record-index' }
-)
-```
-
-That deletes `EMBED_BATCH_SIZE`, `EMBED_CONCURRENCY`, the batch loop with `pMap`, the `embedMany`, `openai` and `capEmbeddingInput` imports, the vector length check (`dimensions` throws the same way) and the usage call in each indexer. The defaults (100 inputs a request, 3 at once) are the ones the indexer used. A search that calls `embed` itself can call `embedder.embedQuery(semanticQuery, { organizationId, source: 'search' })` instead of `embed`, and gets the query cache. Once nothing else imports `capEmbeddingInput`, delete it and its test.
-
-**Check afterwards.**
-
-- A test that spies `ai.embedMany` or stubs `fetch` per input count now sees the embedder's requests: the same batches, and with `onRejectedInput` the same halving order (the batch, each half, the input alone, the input cut short).
-- With `onRejectedInput: { kind: 'null' }`, only a 400 that speaks of the input, its tokens or its length splits the batch (`isRejectedEmbeddingInput`). Any other 400 throws, as does a batch whose every input is rejected, so a job that sent bad options fails instead of storing `null` for every input. If your provider's rejection reads otherwise, pass `isRejectedInput`, and check that one oversized input still comes back `null`. A spy on the module export may not reach the library's own import. Spy on `embedder.embedMany`, or give the embedder a `MockEmbeddingModelV4` from `ai/test`.
-- Query vectors are cached under the query with case and whitespace normalised, kept 5 minutes in memory (500 entries) in front of the shared cache, if any.
-- Queries keep the AI SDK's default retries. A failed query under `budgetMs` logs `Query embedding failed` through `logger` and resolves `null`; a request aborted by `queryTimeoutMs` logs the same way.
-- Usage arrives when the request ends, also for a query whose caller stopped waiting. A hedged query reports the winning request's tokens; the aborted one is billed by the provider but not reported.
 
 ### Adopting attachments
 
@@ -466,32 +358,19 @@ What goes from the app: code that strips the hidden input from each listed schem
 
 ## 0.11.0
 
-No export was removed or renamed, and no existing union requires new switch cases. Several defaults changed for better prompt-cache hit rates, latency and safety, and new helpers remove boilerplate from apps.
+No export was removed or renamed, and no existing union requires new switch cases.
 
 ### Default behaviour changes
 
-- **Parallel read-tool execution even with approval tools registered.** `createChatAgent` now defaults `toolCallConcurrency` to `{ limit: 10, strategy: 'called' }` (Mastra's default `'available'` strategy forced sequential execution on every step whenever any approval/suspend tool existed in the catalog). Steps that only call read tools now execute in parallel; steps calling an approval/suspend tool still run sequentially. Override via `toolCallConcurrency` on `createChatAgent` or `ChatTurnPlan`.
+- **Parallel read-tool execution even with approval tools registered.** `createChatAgent` now defaults `toolCallConcurrency` to `{ limit: 10, strategy: 'called' }` (Mastra's default `'available'` strategy forced sequential execution on every step whenever any approval/suspend tool existed in the catalog). Steps that only call read tools now execute in parallel; steps calling an approval/suspend tool still run sequentially.
 - **Observational Memory idle buffering.** `createMemory` now enables `bufferOnIdle: true` by default so background observations run between user turns instead of blocking the next turn's TTFT (pass `bufferOnIdle: false` to opt out).
 - **Pre-TTFT abort short-circuit.** `runChatTurn` now checks `request.signal.aborted` between pre-stream stages (`scope`, `gate`/`thread`, `thread_lock`, `usage_limit`, `preparation`) and stops early if the caller already disconnected instead of burning DB, quota, or LLM work.
 - **Automatic Anthropic caching with 1–3 explicit breakpoints.** `anthropicRoute` now sets top-level `cacheControl: { type: 'ephemeral' }` whenever a request carries fewer than 4 explicit cache markers (previously only when it had 0). Callers with 1–3 explicit instruction/message breakpoints now also get automatic sliding-tail caching across tool hops and turns within Anthropic's 4-slot limit.
-- **Chat agent defaults.** `createChatAgent` now includes Mastra's `PrefillErrorHandler` (`errorProcessors`) and compacts verbose string-format regexes on all tool schemas (including oRPC/MCP tools via `compactTool`) while sorting tool keys deterministically for cache stability. Opt out with `prefillErrorHandler: false` or `compactToolSchemas: false`. If you added `new PrefillErrorHandler()` to `errorProcessors` yourself, it is deduplicated automatically and you can remove it.
-- **Postgres connection timeout.** `pgStorage` and `createPgPool` now default `connectionTimeoutMillis` to `10_000` ms (pass `0` to wait indefinitely) and accept `statementTimeoutMs`.
+- **Chat agent defaults.** `createChatAgent` now includes Mastra's `PrefillErrorHandler` (`errorProcessors`) and compacts verbose string-format regexes on all tool schemas (including oRPC/MCP tools via `compactTool`) while sorting tool keys deterministically for cache stability. If you added `new PrefillErrorHandler()` to `errorProcessors` yourself, remove it.
+- **Postgres connection timeout.** `pgStorage` now defaults `connectionTimeoutMillis` to `10_000` ms (pass `0` to wait indefinitely).
 - **Framework chat subscription throttling.** `useChatSession` in both `better-mastra/vue` and `better-mastra/react` now defaults `throttleMs` to `40` ms (`DEFAULT_CHAT_THROTTLE_MS`), flushing status, message-count and error transitions immediately while throttling intra-message deltas. Pass `{ throttleMs: 0 }` to restore unthrottled per-delta updates.
-- **Non-idempotent `POST` retry safety.** `createChatFetch` no longer retries ambiguous post-receipt failures (`timeout`, `connection reset`, `unexpected end of stream`) on `POST` requests, preventing duplicate turns; it still retries pre-receipt connect failures (`Failed to fetch`, `offline`, `ECONNREFUSED`, `ENOTFOUND`) and honors `Retry-After` on `503 draining` responses (up to `drainingRetries`, default `2`).
-- **Compact Redis embeddings.** `createEmbedder` writes cached query embeddings as compact base64 `Float32Array` values (`f32:...`, ~3x smaller than JSON) and reads both the new format and existing JSON arrays seamlessly.
-
-### Worth adopting
-
-- **Extended prompt cache TTLs & OpenAI cache routing.** Set `cacheTtl: { instructions: '1h', conversation: '5m' }` (or `'1h'`) on `ChatTurnPlan`, `cacheTtl: '1h'` on `anthropicRoute`, and `promptCacheKey` / `promptCacheRetention: '24h'` on `openAiRoute` or `ChatTurnPlan` to keep shared prefixes warm across longer pauses between user turns.
-- **Tool output size caps & per-turn read deduplication.** Pass `maxModelOutputChars` on `defineTool` to cap oversized payloads seen by the model (keeping full structured data for UI cards) and `memoizePerTurn: true` on `tier: 'read'` tools to deduplicate identical reads within a turn (auto-invalidated on any write).
-- **Unified thread lock + resumable stream coordinator.** Replace separate `createThreadLock` + `createResumableStreams` wiring with `createChatCoordinator` from `better-mastra/resumable` to share one Redis key and one renewal timer per active turn, and pass `resumable` to `ownsThread` for turn-1 ownership checks before the first message persists. Also pass `resumable` to `createShutdown` so active streams drain before closing Postgres/Redis.
-- **O(1) cross-replica resumable streams.** On `bunRedis` and `ioRedis`, cross-replica reconnects now multiplex live chunks over each replica's single shared control Pub/Sub connection with non-blocking `XREAD` gap catch-up instead of opening a dedicated Redis connection per reconnecting client.
-- **Cache-stable page actions.** Use `createClientActionDispatcherTool` + `formatClientActionsSignal` from `better-mastra/tools` so changing pages never alters the `tools` array and never invalidates the prompt cache. `createChatSession` automatically unwraps `run_page_action` calls.
-- **Provider-aware deferred tools.** Use `createDeferredToolSupport` from `better-mastra/tools` to pick Anthropic native `deferLoading` on direct Anthropic routes and a Mastra `InputProcessor` elsewhere.
-- **CI prompt-prefix drift check.** Use `diffPromptPrefixes` from `better-mastra/turn` in tests to assert that two pages or users share the exact same cached system + tool prefix.
-- **Vue thread composable & safe web markdown.** Replace hand-rolled Vue thread switching/loading composables with `useChatThread` (and reactive `useChatSession(() => session)`) from `better-mastra/vue`, and configure web `markdown-it` safely with `configureSafeMarkdownIt` from `better-mastra/client`.
-- **Single-call PostHog batching.** `posthogGenerations` automatically uses `capture.batch` (PostHog `/batch/`) when given `createPostHogCapture(...)`, sending multi-step turns in one HTTP request.
-- **Lightweight manifest generation.** `better-mastra-tool-manifest` now supports `--preload <module>`, factory exports `() => DefinedTool[] | ToolManifest`, and static `defineToolManifest(...)` exports.
+- **Non-idempotent `POST` retry safety.** `createChatFetch` no longer retries ambiguous post-receipt failures (`timeout`, `connection reset`, `unexpected end of stream`) on `POST` requests, preventing duplicate turns; it still retries pre-receipt connect failures (`Failed to fetch`, `offline`, `ECONNREFUSED`, `ENOTFOUND`) and honors `Retry-After` on `503 draining` responses (twice).
+- **Compact Redis embeddings.** `createEmbedder` writes cached query embeddings as compact base64 `Float32Array` values (`f32:...`, ~3x smaller than JSON) (since 0.14 an old JSON value reads as a cache miss).
 
 ## 0.10.0
 
@@ -549,7 +428,7 @@ import { createThreadHandlers, runChatTurn, sweepAbandonedRuns } from 'better-ma
 
 // One per process. Without `redis` it locks within the process, which is right for one instance and for tests.
 export const chatThreadLock = createThreadLock({
-	redis: bunRedis(redis), // or ioRedis(redis), upstashRedis(redis)
+	redis: bunRedis(redis), // or upstashRedis(redis)
 	keyPrefix: 'myapp:chat:thread-lock:',
 	logger
 })
@@ -604,31 +483,22 @@ const showTryAgain = canTryAgain(failure)
 
 An app that renamed the code with `defineChatErrors({ rename })` matches its own code.
 
-### Worth adopting
-
-- `sinks.turnFinished` carries `stageMs` and `streamStartedMs`. Log them with the turn: `timeToFirstTextMs - streamStartedMs` is the model's share of the wait before the first token, the rest is your ports and Mastra's start.
-- A sink or callback that throws is logged as `a turn port failed` and no longer cuts the answer. Remove a `try`/`catch` you added around a sink for that reason.
-
 ## 0.8.0
 
 No export was removed. Three changes in behaviour need a look.
 
 ### Reply suggestions follow the answer's `finish`
 
-The answer's `finish` chunk is no longer held until the replies are in: they follow it as transient parts on the same stream. `createChatSession` handles this and ends the user turn at the answer. A client of your own that stops reading at `finish` loses the replies; keep the earlier order for it:
-
-```ts
-runChatTurn(request, { replySuggestions: { agentId, holdFinish: true } /* … */ })
-```
+The answer's `finish` chunk is no longer held until the replies are in: they follow it as transient parts on the same stream. `createChatSession` handles this and ends the user turn at the answer. A client of your own that stops reading at `finish` loses the replies: read to the end of the stream.
 
 ### Compact tool schemas reach only inputs built with `toolInputSchema`
 
 `toolInputSchema(zodSchema)` from `better-mastra/tools` now leaves out the regular expression zod writes for a string format (190 characters for a UUID, 330 for a datetime). Nothing is wired, and nothing else is changed:
 
-- A tool whose `inputSchema` is `toolInputSchema(…)` gets the compact schema. `{ stringChecks: 'full' }` keeps zod's.
+- A tool whose `inputSchema` is `toolInputSchema(…)` gets the compact schema.
 - A tool made elsewhere and passed as `defineTool({ tool })` keeps the schema its maker wrote. That includes orpc-fn's `createMastraTool`, which converts with oRPC's own converter, and MCP tools.
 
-`measureToolSchemas` from `better-mastra/turn` shows what each tool's schema costs, before and after. The changed schemas are a new prompt prefix, so the provider's cache is written once more on the first turn after the deploy.
+The changed schemas are a new prompt prefix, so the provider's cache is written once more on the first turn after the deploy.
 
 ### A list of instruction blocks is cached per block
 
@@ -640,9 +510,3 @@ plan: {
 	signal: `The user is on ${page}.` // what changes per request
 }
 ```
-
-### Worth adopting
-
-- `parseChatTurnBody(chatTurnBodySchema.extend({ … }), json)` from `better-mastra/turn` checks every message part with the AI SDK, in place of a hand-written schema and a cast.
-- `defineChatErrors({ codes, rename })` gives the app's own refusal codes one typed list for `gate`, `admit`, `refusals` and the client.
-- `plan.outputProcessors` fixes in code what the prompt would otherwise need a rule for; the streamed text, the stored thread and the turn's report all get the rewritten text.

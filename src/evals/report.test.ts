@@ -9,7 +9,6 @@ import {
 	formatModelComparison,
 	formatReport,
 	percentile,
-	scoreLabels,
 	summarize
 } from './report.js'
 
@@ -171,47 +170,6 @@ test('a model comparison has one row per model', () => {
 		'| model/a | 100% | - | 1.0 s | 1.0 s | $0.0100 | $0.0100 | 25% |',
 		'| model/b | 0% | - | 1.0 s | 1.0 s | $0.0100 | $0.0100 | 25% |'
 	])
-})
-
-test('labelled runs score an eager extractor as keeping often and agreeing rarely', () => {
-	const score = scoreLabels(
-		['openIssues', 'userGoals', 'contactPreferences'] as const,
-		[
-			{ id: 'goal', expected: ['userGoals'], kept: ['userGoals'] },
-			{ id: 'balance', expected: [], kept: ['userGoals', 'openIssues'] }
-		]
-	)
-	expect(score).toEqual(
-		expect.objectContaining({
-			runs: 2,
-			keepRate: 1,
-			agreement: 0.5,
-			failures: [expect.objectContaining({ id: 'balance' })]
-		})
-	)
-	expect(score.labels).toEqual({
-		openIssues: {
-			kept: 1,
-			shouldKeep: 0,
-			keptCorrectly: 0,
-			precision: 0,
-			recall: null
-		},
-		userGoals: {
-			kept: 2,
-			shouldKeep: 1,
-			keptCorrectly: 1,
-			precision: 0.5,
-			recall: 1
-		},
-		contactPreferences: {
-			kept: 0,
-			shouldKeep: 0,
-			keptCorrectly: 0,
-			precision: null,
-			recall: null
-		}
-	})
 })
 
 test('a suite runs each case per repeat, checks it, judges it and runs cache probes one at a time', async () => {

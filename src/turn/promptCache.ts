@@ -21,9 +21,6 @@ type ToolMessage = Extract<PromptMessage, { readonly role: 'tool' }>
 
 type MessageProviderOptions = PromptMessage['providerOptions']
 
-/** Cache lifetime for Anthropic/OpenRouter prompt cache breakpoints (`'5m'` default, `'1h'` extended). */
-export type PromptCacheTtl = '5m' | '1h'
-
 /**
  * Anthropic's ephemeral cache marker (5-minute TTL), under the keys Anthropic
  * and OpenRouter read it from; every other provider ignores both and caches by prefix.
@@ -33,30 +30,13 @@ export const CACHE_MARKER = {
 	openrouter: { cacheControl: { type: 'ephemeral' } }
 } as const
 
-/** Extended 1-hour Anthropic/OpenRouter ephemeral cache marker for shared instruction/tool prefixes. */
-export const CACHE_MARKER_1H = {
-	anthropic: { cacheControl: { type: 'ephemeral', ttl: '1h' } },
-	openrouter: { cacheControl: { type: 'ephemeral', ttl: '1h' } }
-} as const
+const wrappedModels = new WeakMap<LanguageModelObject, LanguageModelObject>()
 
-/** Returns the cache marker for the requested TTL (`'5m'` default or `'1h'`). */
-export function cacheMarkerFor(
-	ttl: PromptCacheTtl = '5m'
-): typeof CACHE_MARKER | typeof CACHE_MARKER_1H {
-	return ttl === '1h' ? CACHE_MARKER_1H : CACHE_MARKER
-}
-
-const wrappedModels5m = new WeakMap<LanguageModelObject, LanguageModelObject>()
-const wrappedModels1h = new WeakMap<LanguageModelObject, LanguageModelObject>()
-
-/** The model with the conversation markers added to the prompt of every call it makes. Memoized per `(model, ttl)`. */
+/** The model with the conversation markers added to the prompt of every call it makes. Memoized per model. */
 export function withConversationCache(
-	model: LanguageModelObject,
-	options: { readonly ttl?: PromptCacheTtl } = {}
+	model: LanguageModelObject
 ): LanguageModelObject {
-	const ttl = options.ttl ?? '5m'
-	const cache = ttl === '1h' ? wrappedModels1h : wrappedModels5m
-	const cached = cache.get(model)
+	const cached = wrappedModels.get(model)
 	if (cached) return cached
 
 	const wrapped = wrapLanguageModel({
@@ -64,11 +44,11 @@ export function withConversationCache(
 		middleware: {
 			transformParams: async ({ params }) => ({
 				...params,
-				prompt: markConversationForCache(params.prompt, ttl)
+				prompt: markConversationForCache(params.prompt)
 			})
 		}
 	})
-	cache.set(model, wrapped)
+	wrappedModels.set(model, wrapped)
 	return wrapped
 }
 
@@ -81,8 +61,7 @@ export function withConversationCache(
  * marker on the message goes on every result, and Anthropic takes four.
  */
 export function markConversationForCache(
-	prompt: ModelCallPrompt,
-	ttl: PromptCacheTtl = '5m'
+	prompt: ModelCallPrompt
 ): ModelCallPrompt {
 	const lastIndex = prompt.length - 1
 	// `map` + `lastIndexOf`: the build targets ES2022, which has no `findLastIndex`.
@@ -91,16 +70,11 @@ export function markConversationForCache(
 		.lastIndexOf(true)
 
 	return prompt.map((message, index) =>
-		index === lastIndex || index === userIndex
-			? withMarker(message, ttl)
-			: message
+		index === lastIndex || index === userIndex ? withMarker(message) : message
 	)
 }
 
-function withMarker(
-	message: PromptMessage,
-	ttl: PromptCacheTtl
-): PromptMessage {
+function withMarker(message: PromptMessage): PromptMessage {
 	return typedSwitch(message, 'role', {
 		...typedSwitchGroup(
 			message,
@@ -108,17 +82,14 @@ function withMarker(
 			['system', 'user', 'assistant'],
 			(other): PromptMessage => ({
 				...other,
-				providerOptions: withCacheControl(other.providerOptions, ttl)
+				providerOptions: withCacheControl(other.providerOptions)
 			})
 		),
-		tool: (tool) => withMarkerOnLastResult(tool, ttl)
+		tool: withMarkerOnLastResult
 	})
 }
 
-function withMarkerOnLastResult(
-	message: ToolMessage,
-	ttl: PromptCacheTtl
-): ToolMessage {
+function withMarkerOnLastResult(message: ToolMessage): ToolMessage {
 	const lastResult = message.content
 		.map((part) => part.type === 'tool-result')
 		.lastIndexOf(true)
@@ -129,7 +100,7 @@ function withMarkerOnLastResult(
 			index === lastResult
 				? {
 						...part,
-						providerOptions: withCacheControl(part.providerOptions, ttl)
+						providerOptions: withCacheControl(part.providerOptions)
 					}
 				: part
 		)
@@ -137,15 +108,12 @@ function withMarkerOnLastResult(
 }
 
 /** The options with the cache marker added, keeping what they already say per provider, such as reasoning details. */
-export function withCacheControl(
-	providerOptions: MessageProviderOptions,
-	ttl: PromptCacheTtl = '5m'
+function withCacheControl(
+	providerOptions: MessageProviderOptions
 ): NonNullable<MessageProviderOptions> {
-	const marker = cacheMarkerFor(ttl)
-
 	return {
 		...providerOptions,
-		anthropic: { ...providerOptions?.anthropic, ...marker.anthropic },
-		openrouter: { ...providerOptions?.openrouter, ...marker.openrouter }
+		anthropic: { ...providerOptions?.anthropic, ...CACHE_MARKER.anthropic },
+		openrouter: { ...providerOptions?.openrouter, ...CACHE_MARKER.openrouter }
 	}
 }

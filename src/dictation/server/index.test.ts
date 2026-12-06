@@ -1,6 +1,18 @@
-import { describe, expect, mock, test } from 'bun:test'
+import {
+	afterEach,
+	describe,
+	expect,
+	type Mock,
+	mock,
+	spyOn,
+	test
+} from 'bun:test'
 
 import { issueSonioxTemporaryKey, SonioxKeyError } from './index.js'
+
+afterEach(() => {
+	fetchSpy?.mockRestore()
+})
 
 describe('issueSonioxTemporaryKey', () => {
 	test('should ask the EU region for a single-use transcription key that connects within a minute and lasts ten minutes', async () => {
@@ -14,8 +26,7 @@ describe('issueSonioxTemporaryKey', () => {
 
 		const key = await issueSonioxTemporaryKey({
 			apiKey: 'account-key',
-			region: 'eu',
-			fetch: fetchImpl
+			region: 'eu'
 		})
 
 		// The account key authorizes the EU request, which names no user.
@@ -50,12 +61,10 @@ describe('issueSonioxTemporaryKey', () => {
 
 		const key = await issueSonioxTemporaryKey({
 			apiKey: 'account-key',
-			clientReferenceId: 'org_1',
-			fetch: fetchImpl
+			clientReferenceId: 'org_1'
 		})
 
-		const [url, init] = (fetchImpl as unknown as ReturnType<typeof mock>).mock
-			.calls[0] as [string, RequestInit]
+		const [url, init] = fetchImpl.mock.calls[0] as [string, RequestInit]
 		expect(url).toBe('https://api.soniox.com/v1/auth/temporary-api-key')
 		expect(JSON.parse(String(init.body))).toMatchObject({
 			client_reference_id: 'org_1'
@@ -66,20 +75,16 @@ describe('issueSonioxTemporaryKey', () => {
 	})
 
 	test('should throw the status when Soniox refuses, or answers 201 without a usable key', async () => {
+		fakeFetch(429, JSON.stringify({ error_type: 'rate' }))
 		await expect(
-			issueSonioxTemporaryKey({
-				apiKey: 'account-key',
-				fetch: fakeFetch(429, JSON.stringify({ error_type: 'rate' }))
-			})
+			issueSonioxTemporaryKey({ apiKey: 'account-key' })
 		).rejects.toEqual(new SonioxKeyError(429))
+		fakeFetch(
+			201,
+			JSON.stringify({ api_key: 'temporary-key', expires_at: 'soon' })
+		)
 		await expect(
-			issueSonioxTemporaryKey({
-				apiKey: 'account-key',
-				fetch: fakeFetch(
-					201,
-					JSON.stringify({ api_key: 'temporary-key', expires_at: 'soon' })
-				)
-			})
+			issueSonioxTemporaryKey({ apiKey: 'account-key' })
 		).rejects.toEqual(new SonioxKeyError(201))
 	})
 
@@ -91,17 +96,10 @@ describe('issueSonioxTemporaryKey', () => {
 			)
 		const onUsage = mock(async () => {})
 
-		await issueSonioxTemporaryKey({
-			apiKey: 'a',
-			region: 'eu',
-			fetch: issued(),
-			onUsage
-		})
-		await issueSonioxTemporaryKey({
-			apiKey: 'a',
-			fetch: fakeFetch(500, ''),
-			onUsage
-		}).catch(() => {})
+		issued()
+		await issueSonioxTemporaryKey({ apiKey: 'a', region: 'eu', onUsage })
+		fakeFetch(500, '')
+		await issueSonioxTemporaryKey({ apiKey: 'a', onUsage }).catch(() => {})
 
 		expect(onUsage.mock.calls as unknown[]).toEqual([
 			[
@@ -112,10 +110,10 @@ describe('issueSonioxTemporaryKey', () => {
 				}
 			]
 		])
+		issued()
 		await expect(
 			issueSonioxTemporaryKey({
 				apiKey: 'a',
-				fetch: issued(),
 				onUsage: async () => {
 					throw new Error('database down')
 				}
@@ -124,9 +122,13 @@ describe('issueSonioxTemporaryKey', () => {
 	})
 })
 
-function fakeFetch(status: number, body: string) {
-	return mock(
-		async (_url: string | URL | Request, _init?: RequestInit) =>
-			new Response(body, { status })
-	) as unknown as typeof fetch
+let fetchSpy: Mock<typeof fetch> | undefined
+
+/** Soniox answers the next requests with `status` and `body`. */
+function fakeFetch(status: number, body: string): Mock<typeof fetch> {
+	fetchSpy?.mockRestore()
+	fetchSpy = spyOn(globalThis, 'fetch').mockImplementation(
+		(async () => new Response(body, { status })) as unknown as typeof fetch
+	)
+	return fetchSpy
 }

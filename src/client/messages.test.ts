@@ -5,15 +5,16 @@ import {
 	findStrandedToolCalls,
 	isShowingProgress,
 	isToolResultPart,
-	isUserFacingPart,
 	mergeThreadMessages,
 	readReplySuggestions,
 	readStopReason,
 	selectRequestMessages,
-	type ToolPart,
 	toMessageBlocks,
 	toolPartStatus
 } from './messages'
+import { isUserFacingPart } from '../protocol/index.js'
+import { streamingTurn } from './clientFixtures.test'
+import type { ToolPart } from './parts'
 import {
 	expiredChanges,
 	isApprovalStepAnswered,
@@ -387,18 +388,7 @@ describe('toolPartStatus', () => {
 		const cutOff = tool('old', 'input-available') as ToolPart
 		const view = readTurnView(
 			{
-				turn: {
-					kind: 'streaming',
-					userTurn: {
-						queued: undefined,
-						retried: false,
-						followUps: 0,
-						answering: [],
-						resumedRunIds: [],
-						resume: undefined,
-						watching: false
-					}
-				}
+				turn: streamingTurn
 			},
 			{
 				messages: [
@@ -493,7 +483,7 @@ describe('pending changes', () => {
 		])
 	})
 
-	test('gives the waiting approval the input of its tool part', () => {
+	test('picks the approval a waiting turn waits for, with the input of its tool part', () => {
 		const messages = [
 			assistant('a1', [
 				{
@@ -502,12 +492,44 @@ describe('pending changes', () => {
 				} as UIMessage['parts'][number]
 			])
 		]
-		const turn = { kind: 'waiting', changes: [approval] }
+		const turn = { kind: 'waiting', changes: [run, approval] }
 
 		expect(pendingApproval(turn, messages)).toEqual({
 			...approval,
 			input: { goal: 'Bil' }
 		})
 		expect(pendingApproval(turn)).toBe(approval as PendingApproval)
+		expect(pendingApproval({ kind: 'waiting', changes: [run] })).toBeNull()
+		expect(pendingApproval({ kind: 'idle' })).toBeNull()
+	})
+})
+
+describe('toMessageBlocks options', () => {
+	test('toMessageBlocks optionally includes reasoning, files, and merges text', () => {
+		const msg = {
+			id: 'm1',
+			role: 'assistant' as const,
+			parts: [
+				{
+					type: 'reasoning' as const,
+					text: 'Thinking...',
+					state: 'done' as const
+				},
+				{ type: 'text' as const, text: 'Hello ' },
+				{ type: 'text' as const, text: 'world' },
+				{
+					type: 'file' as const,
+					url: 'https://example.com/a.pdf',
+					mediaType: 'application/pdf'
+				}
+			]
+		}
+		const blocks = toMessageBlocks(msg, {
+			includeReasoning: true,
+			includeFiles: true,
+			mergeText: true
+		})
+		expect(blocks.map((b) => b.kind)).toEqual(['reasoning', 'text', 'file'])
+		expect(blocks[1]).toMatchObject({ kind: 'text', text: 'Hello world' })
 	})
 })

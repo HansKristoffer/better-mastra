@@ -57,6 +57,12 @@ const admissionScripts = new WeakMap<
 	(keys: readonly string[], args: readonly string[]) => Promise<unknown>
 >()
 
+/** Runs the admission script on a raw Redis client, by its SHA. */
+function scriptOn(client: { send: RedisSend }): RunRedisScript {
+	return (_script, keys, args) =>
+		admissionScriptOf(client, client.send)(keys, args.map(String))
+}
+
 function admissionScriptOf(client: object, send: RedisSend) {
 	let script = admissionScripts.get(client)
 
@@ -77,27 +83,18 @@ function admissionScriptOf(client: object, send: RedisSend) {
  * refuses it. No user id reaches Redis: the keys carry an HMAC of it under
  * `secret`, in one hash slot per user. Each operation counts on its own.
  *
- * Pass either `runScript`, a Redis client with a raw `send` (Bun's
+ * Pass either `runScript` or a Redis client with a raw `send` (Bun's
  * `RedisClient`, hanzio's `createManagedRedis`), which runs the script by
- * its SHA, or a Redis adapter with `eval` (`bunRedis`, `ioRedis`,
- * `upstashRedis`).
+ * its SHA.
  */
 export async function admitUserRequest(
 	input: (
 		| { readonly runScript: RunRedisScript; readonly redis?: undefined }
 		| {
-				readonly redis:
-					| {
-							/** A raw command, as Bun's `RedisClient.send`. Runs the script by its SHA. */
-							send(command: string, args: string[]): Promise<unknown>
-					  }
-					| {
-							eval?(
-								script: string,
-								keys: readonly string[],
-								args: readonly (string | number)[]
-							): Promise<unknown>
-					  }
+				readonly redis: {
+					/** A raw command, as Bun's `RedisClient.send`. Runs the script by its SHA. */
+					send(command: string, args: string[]): Promise<unknown>
+				}
 				readonly runScript?: undefined
 		  }
 	) & {
@@ -120,21 +117,8 @@ export async function admitUserRequest(
 
 	const signal = AbortSignal.timeout(input.timeoutMs ?? 3_000)
 
-	const { redis } = input
 	const runScript: RunRedisScript =
-		input.runScript ??
-		((script, keys, args) => {
-			// Before `eval`: Bun's `RedisClient` has both, its `eval` in another shape.
-			if (redis && 'send' in redis) {
-				return admissionScriptOf(redis, redis.send)(keys, args.map(String))
-			}
-			if (redis?.eval) return redis.eval(script, keys, args)
-			return Promise.reject(
-				new Error(
-					'admitUserRequest: redis client implements neither send() nor eval()'
-				)
-			)
-		})
+		input.redis === undefined ? input.runScript : scriptOn(input.redis)
 
 	try {
 		// The deadline holds even for a client that ignores the signal.
