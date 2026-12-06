@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import type { UIMessageChunk } from 'ai'
-import { type Context, Hono } from 'hono'
+import { Hono } from 'hono'
 import { z } from 'zod'
 
 import { chatTurnBodySchema } from '../protocol/index.js'
@@ -12,6 +12,7 @@ import { type ChatRouteOptions, createChatRoute } from './chatRoute.js'
 import type { ResumableStreams } from '../resumable/index.js'
 
 const THREAD = { threadId: 'thread-1', resourceId: 'org:user' }
+const BODY = chatTurnBodySchema.omit({ threadId: true })
 
 function answer(): ReadableStream<UIMessageChunk> {
 	return new ReadableStream({
@@ -33,13 +34,10 @@ function appWith(options: {
 		createChatRoute<string, ChatTurnBody>({
 			path: '/chat',
 			auth: async (c) => c.req.header('authorization') ?? null,
-			parseBody: (json) =>
-				typeof json === 'object' && json && 'messages' in json
-					? (json as ChatTurnBody)
-					: undefined,
+			bodySchema: BODY,
 			runTurn: async (request) => {
 				options.seen?.push(request)
-				return request.body.messages.length === 0
+				return request.body.trigger === 'regenerate-message'
 					? refused('turn_in_progress')
 					: { kind: 'stream', threadKey: THREAD, stream: answer() }
 			},
@@ -77,7 +75,14 @@ describe('createChatRoute', () => {
 				.status
 		).toBe(401)
 		expect((await app.request(post({ nope: true }))).status).toBe(400)
-		expect((await app.request(post({ messages: [] }))).status).toBe(409)
+		expect((await app.request(post({ messages: [] }))).status).toBe(400)
+		expect(
+			(
+				await app.request(
+					post({ messages: [MESSAGE], trigger: 'regenerate-message' })
+				)
+			).status
+		).toBe(409)
 	})
 
 	test('should stream the turn as SSE, bound to the request signal', async () => {
@@ -195,29 +200,6 @@ describe('createChatRoute', () => {
 		expect(unknown.status).toBe(400)
 	})
 
-	test("should call the app's parseBody as a method of its options", async () => {
-		// Given options whose parseBody reads another of their fields
-		const options = {
-			path: '/chat',
-			auth: async (c: Context) => c.req.header('authorization') ?? null,
-			minMessages: 1,
-			parseBody(json: unknown): ChatTurnBody | undefined {
-				const body = json as ChatTurnBody
-				return body.messages.length >= this.minMessages ? body : undefined
-			},
-			runTurn: async () =>
-				({ kind: 'stream', threadKey: THREAD, stream: answer() }) as const
-		}
-		const app = new Hono().route(
-			'/',
-			createChatRoute<string, ChatTurnBody>(options)
-		)
-
-		// When a turn is posted, then the route keeps parseBody's receiver
-		expect((await app.request(post({ messages: [MESSAGE] }))).status).toBe(200)
-		expect((await app.request(post({ messages: [] }))).status).toBe(400)
-	})
-
 	test("should take an app's options interface that extends ChatRouteOptions", async () => {
 		interface AppRouteOptions extends ChatRouteOptions<string, ChatTurnBody> {
 			readonly name: string
@@ -226,7 +208,7 @@ describe('createChatRoute', () => {
 			name: 'chat',
 			path: '/chat',
 			auth: async (c) => c.req.header('authorization') ?? null,
-			parseBody: (json) => json as ChatTurnBody,
+			bodySchema: BODY,
 			runTurn: async () => ({
 				kind: 'stream',
 				threadKey: THREAD,
@@ -313,7 +295,7 @@ describe('createChatRoute', () => {
 			createChatRoute<string, ChatTurnBody>({
 				path: '/chat',
 				auth: async () => 'user',
-				parseBody: (json) => json as ChatTurnBody,
+				bodySchema: BODY,
 				runTurn: async (request) => {
 					seen.push(request)
 					draining = true

@@ -64,7 +64,7 @@ export {
 	defineRequestContextHolder,
 	type RequestContextHolder
 } from './requestContext.js'
-export { SSE_HEARTBEAT_MS, toChatStreamResponse } from './response.js'
+export { toChatStreamResponse } from './response.js'
 export {
 	type ChatTurnDeps,
 	type ChatTurnLogger,
