@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test'
+import { afterAll, describe, expect, test } from 'bun:test'
 
 import { appStateLifecycle, webSocketFactory } from './adapters.js'
 
@@ -29,10 +29,16 @@ class FakeSocket extends EventTarget {
 	}
 }
 
+const realWebSocket = globalThis.WebSocket
+globalThis.WebSocket = FakeSocket as unknown as typeof WebSocket
+afterAll(() => {
+	globalThis.WebSocket = realWebSocket
+})
+
 function open(headers: boolean) {
 	const messages: string[] = []
 	let closes = 0
-	const socket = webSocketFactory({ headers, WebSocket: FakeSocket }).open(
+	const socket = webSocketFactory({ headers }).open(
 		'wss://soniox.test',
 		headers ? { Authorization: 'Bearer key' } : {},
 		{

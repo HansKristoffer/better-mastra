@@ -6,7 +6,7 @@
 
 import type { DictationSocketFactory } from './session.js'
 
-/** What `useDictation` takes, with `hear` to deliver recognized words and `finish` to end the stream. */
+/** Dictation options for the bindings and the controller, with `hear` to deliver recognized words and `finish` to end the stream. */
 export function fakeDictation() {
 	let handlers: Parameters<DictationSocketFactory['open']>[2] | undefined
 	let closed = false

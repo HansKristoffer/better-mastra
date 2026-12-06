@@ -102,10 +102,10 @@ interface BrowserAudio {
 }
 
 /** Soniox's native rate; the phone's recorder is asked for it and reports what it delivers. */
-export const DICTATION_SAMPLE_RATE = 16_000
+const DICTATION_SAMPLE_RATE = 16_000
 
 /** 100 ms per buffer at 16 kHz, so the first words show quickly. */
-export const DICTATION_BUFFER_SAMPLES = 1_600
+const DICTATION_BUFFER_SAMPLES = 1_600
 
 /** Small browser chunks keep the first words on screen within a few hundred ms. */
 const MEDIA_RECORDER_TIMESLICE_MS = 120
@@ -114,7 +114,7 @@ const MEDIA_RECORDER_TIMESLICE_MS = 120
 const MAX_WAITING_FRAMES = 128
 
 /** Fallback wait for MediaRecorder's `stop` event when a device disconnects mid-recording. */
-const DEFAULT_MEDIA_STOP_TIMEOUT_MS = 2_000
+const MEDIA_STOP_TIMEOUT_MS = 2_000
 
 const WEBSOCKET_OPEN = 1
 
@@ -126,15 +126,14 @@ const WEBSOCKET_OPEN = 1
  * starts at once.
  */
 export function webSocketFactory(
-	options: { readonly headers?: boolean; readonly WebSocket?: unknown } = {}
+	options: { readonly headers?: boolean } = {}
 ): DictationSocketFactory {
 	const sendsHeaders = options.headers ?? false
 
 	return {
 		sendsHeaders,
 		open(url, headers, handlers) {
-			const Socket = (options.WebSocket ??
-				globalThis.WebSocket) as WebSocketConstructor
+			const Socket = globalThis.WebSocket as unknown as WebSocketConstructor
 			const socket = sendsHeaders
 				? new (
 						Socket as new (
@@ -298,15 +297,8 @@ export function audioApiMicrophone(
  * so there is no resampling in the page. The permission request opens the
  * stream; a refusal is `false`, a missing microphone throws.
  */
-export function mediaRecorderMicrophone(
-	options: {
-		readonly audio?: object
-		/** Maximum wait for `MediaRecorder`'s `stop` event before releasing tracks anyway. Default 2 s. */
-		readonly stopTimeoutMs?: number
-	} = {}
-): DictationMicrophone {
+export function mediaRecorderMicrophone(): DictationMicrophone {
 	const browser = globalThis as unknown as BrowserAudio
-	const stopTimeoutMs = options.stopTimeoutMs ?? DEFAULT_MEDIA_STOP_TIMEOUT_MS
 	let stream: MediaStreamLike | undefined
 	let recorder: MediaRecorderLike | undefined
 
@@ -320,10 +312,7 @@ export function mediaRecorderMicrophone(
 		async requestPermission() {
 			try {
 				const nextStream = await browser.navigator.mediaDevices.getUserMedia({
-					audio: options.audio ?? {
-						echoCancellation: true,
-						noiseSuppression: true
-					}
+					audio: { echoCancellation: true, noiseSuppression: true }
 				})
 				releaseTracks(stream)
 				stream = nextStream
@@ -376,7 +365,7 @@ export function mediaRecorderMicrophone(
 							clearTimeout(timer)
 							resolve()
 						}
-						const timer = setTimeout(done, stopTimeoutMs)
+						const timer = setTimeout(done, MEDIA_STOP_TIMEOUT_MS)
 						active.addEventListener('stop', done, { once: true })
 						active.addEventListener('error', done, { once: true })
 						try {

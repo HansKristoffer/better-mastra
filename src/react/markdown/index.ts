@@ -15,7 +15,6 @@ import {
 	type ReactNode,
 	useEffect,
 	useMemo,
-	useRef,
 	useState
 } from 'react'
 import {
@@ -58,8 +57,6 @@ export interface StreamingMarkdownProps {
 	readonly style?: MarkdownStyles
 	/** The device asks for reduced motion: words appear without fading. */
 	readonly reducedMotion?: boolean
-	/** Opens a link; return false to keep the renderer from opening it. Only safe links reach it. */
-	readonly onLinkPress?: (url: string) => boolean
 	/** Which links are safe: `'all'` (default) web, mail, phone and relative links (`isSafeUrl`), `'web'` only `http(s)` (`isWebUrl`). */
 	readonly safeLinks?: 'all' | 'web'
 	/**
@@ -69,8 +66,6 @@ export interface StreamingMarkdownProps {
 	 * while the answer streams the fade draws `text` and `body` itself.
 	 */
 	readonly rules?: RenderRules
-	/** The app's own markdown-it parser; keep its identity stable too. Default: the renderer's own settings, built once. */
-	readonly markdownit?: MarkdownProps['markdownit']
 }
 
 /**
@@ -128,21 +123,12 @@ export const StreamingMarkdown = memo(function StreamingMarkdown({
 	streaming = false,
 	style,
 	reducedMotion = false,
-	onLinkPress,
 	safeLinks = 'all',
-	rules,
-	markdownit
+	rules
 }: StreamingMarkdownProps): ReactNode {
 	const shown = useWordReveal(text, streaming)
 	const source = streaming ? trimIncompleteMarkdown(shown) : shown
 	const fadeIn = streaming && !reducedMotion
-	const onLinkPressRef = useRef(onLinkPress)
-	onLinkPressRef.current = onLinkPress
-	const opensLink = useMemo(() => {
-		const isSafe = safeLinks === 'web' ? isWebUrl : isSafeUrl
-		return (url: string) =>
-			isSafe(url) && (onLinkPressRef.current?.(url) ?? true)
-	}, [safeLinks])
 
 	return createElement(
 		View,
@@ -154,9 +140,8 @@ export const StreamingMarkdown = memo(function StreamingMarkdown({
 				source: paragraph,
 				style,
 				fadeIn,
-				onLinkPress: opensLink,
-				rules,
-				markdownit
+				onLinkPress: safeLinks === 'web' ? isWebUrl : isSafeUrl,
+				rules
 			})
 		)
 	)
@@ -168,7 +153,6 @@ interface MarkdownParagraphProps {
 	readonly fadeIn: boolean
 	readonly onLinkPress: (url: string) => boolean
 	readonly rules: RenderRules | undefined
-	readonly markdownit: MarkdownProps['markdownit'] | undefined
 }
 
 function sameParagraphProps(
@@ -179,8 +163,7 @@ function sameParagraphProps(
 		prev.source !== next.source ||
 		prev.style !== next.style ||
 		prev.onLinkPress !== next.onLinkPress ||
-		prev.rules !== next.rules ||
-		prev.markdownit !== next.markdownit
+		prev.rules !== next.rules
 	) {
 		return false
 	}
@@ -204,8 +187,7 @@ const MarkdownParagraph = memo(function MarkdownParagraph({
 	style,
 	fadeIn,
 	onLinkPress,
-	rules: appRules,
-	markdownit
+	rules: appRules
 }: MarkdownParagraphProps): ReactNode {
 	// A paragraph on screen before the fade starts has been read; one mounted
 	// while it runs fades from its first word.
@@ -223,7 +205,7 @@ const MarkdownParagraph = memo(function MarkdownParagraph({
 			...(style ? { style } : {}),
 			rules,
 			onLinkPress,
-			markdownit: markdownit ?? defaultParser(),
+			markdownit: defaultParser(),
 			allowedImageHandlers: NO_IMAGE_HANDLERS,
 			topLevelMaxExceededItem: NO_OVERFLOW_ITEM
 		},
@@ -324,7 +306,7 @@ function FadingWord({
 // FUNCTIONS
 
 /** An `rgb()`, `rgba()`, or `#hex` colour scaled by the given opacity; any other format is returned unchanged. */
-export function withAlpha(color: string, alpha: number): string {
+function withAlpha(color: string, alpha: number): string {
 	const rgb =
 		/^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)$/.exec(
 			color.trim()
