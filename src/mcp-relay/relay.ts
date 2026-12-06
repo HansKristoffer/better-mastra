@@ -8,6 +8,9 @@ import {
 	type Tool,
 	UnauthorizedError
 } from '@modelcontextprotocol/client'
+import { anySignal, isRecord, raceAbort } from 'hanzio'
+
+import { withoutProperties } from '../protocol/jsonSchema.js'
 
 /** How long one discovery may take in all, connecting and every `tools/list` page, before the host goes on without the remote. */
 const DISCOVERY_TIMEOUT_MS = 5_000
@@ -124,12 +127,11 @@ export type McpRelay<Caller> = {
 	/** Starts discovery now, such as at boot, so no request waits for it. Never throws. */
 	warm: () => void
 	/**
-	 * Fast synchronous ownership check used by `withRelayedTools` to avoid
-	 * touching unrelated or down relays on `tools/call`. Returns `true` when
-	 * this relay is known to own `name`, `false` when it definitely cannot,
-	 * and `undefined` when discovery has not yet resolved whether it does.
+	 * Whether this relay owns `name`, without touching the remote, so
+	 * `withRelayedTools` leaves unrelated or down relays alone on
+	 * `tools/call`: `undefined` while no discovery has answered whether it does.
 	 */
-	ownsTool?: (name: string) => boolean | undefined
+	ownsTool: (name: string) => boolean | undefined
 	/**
 	 * Calls a relayed tool as `caller`. A refused credential, a remote that
 	 * is down and a remote error all come back as a tool error result; only
@@ -211,7 +213,7 @@ export function createMcpRelay<Caller>(
 						...tool,
 						name,
 						...(renamed.description && { description: renamed.description }),
-						inputSchema: withoutInputs(tool.inputSchema, hiddenNames)
+						inputSchema: withoutProperties(tool.inputSchema, hiddenNames)
 					}
 				}
 			]
@@ -276,117 +278,106 @@ export function createMcpRelay<Caller>(
 		},
 		callTool: async (name, args, caller, callOptions = {}) => {
 			const { signal } = callOptions
-			if (signal?.aborted) {
-				throw signal.reason ?? new DOMException('Aborted', 'AbortError')
-			}
+			signal?.throwIfAborted()
 
 			const discovered = await current()
-			if (signal?.aborted) {
-				throw signal.reason ?? new DOMException('Aborted', 'AbortError')
-			}
+			signal?.throwIfAborted()
 
 			const tool = discovered?.remote.get(name)
 			if (!discovered) return toolError(unreachableText(name))
 			if (!tool) return toolError(`Unknown tool: ${name}`)
 
 			const callTimeoutMs = callOptions.timeoutMs ?? defaultCallTimeoutMs
-			const controller = new AbortController()
-			const onCallerAbort = () =>
-				controller.abort(
-					signal?.reason ?? new DOMException('Aborted', 'AbortError')
-				)
-			signal?.addEventListener('abort', onCallerAbort, { once: true })
-			const timer =
-				callTimeoutMs > 0 && Number.isFinite(callTimeoutMs)
-					? setTimeout(
-							() =>
-								controller.abort(
-									new Error(
-										`MCP relay call ${name} timed out after ${callTimeoutMs}ms`
-									)
-								),
-							callTimeoutMs
-						)
-					: undefined
-
-			let headers: Record<string, string>
-			let input: Record<string, unknown> | undefined
-			try {
-				headers = await options.headers(caller, { signal: controller.signal })
-				input = await withHiddenInputs(args, tool, options.hiddenInputs, caller)
-			} catch (error) {
-				clearTimeout(timer)
-				signal?.removeEventListener('abort', onCallerAbort)
+			const hasDeadline = callTimeoutMs > 0 && Number.isFinite(callTimeoutMs)
+			const deadline = new AbortController()
+			const timer = hasDeadline
+				? setTimeout(
+						() =>
+							deadline.abort(
+								new Error(
+									`MCP relay call ${name} timed out after ${callTimeoutMs}ms`
+								)
+							),
+						callTimeoutMs
+					)
+				: undefined
+			const callSignal = anySignal(signal, deadline.signal)
+			const timeoutOpt = hasDeadline ? { timeout: callTimeoutMs } : {}
+			const credentialsFailed = (error: unknown) => {
 				if (signal?.aborted) throw error
 				options.onError?.(error, { phase: 'call', tool: name })
 				return toolError(credentialsText(name))
 			}
-
-			const timeoutOpt =
-				callTimeoutMs > 0 && Number.isFinite(callTimeoutMs)
-					? { timeout: callTimeoutMs }
-					: {}
-			const attempt = (attemptHeaders: Record<string, string>) =>
+			const attempt = (headers: Record<string, string>) =>
 				callRemote(
 					options.url,
-					attemptHeaders,
-					controller.signal,
+					headers,
+					callSignal,
 					async (client, transport) => {
 						await client.connect(transport, {
 							...(discovered.prior && { prior: discovered.prior }),
-							signal: controller.signal,
+							signal: callSignal,
 							...timeoutOpt
 						})
 						// Typed with the 2024 `toolResult` shape too; passed on as the remote sent it.
 						return (await client.callTool(
 							{ name: tool.name, ...(input && { arguments: input }) },
-							{ toolDefinition: tool, signal: controller.signal, ...timeoutOpt }
+							{ toolDefinition: tool, signal: callSignal, ...timeoutOpt }
 						)) as CallToolResult
 					}
 				)
+
+			let headers: Record<string, string>
+			let input: Record<string, unknown> | undefined
 			try {
 				try {
-					return await attempt(headers)
+					headers = await options.headers(caller, { signal: callSignal })
+					input = await fillHiddenInputs(
+						args,
+						tool,
+						options.hiddenInputs,
+						caller
+					)
 				} catch (error) {
-					if (
-						signal?.aborted ||
-						!options.onUnauthorized ||
-						httpStatusOf(error) !== 401
-					) {
-						throw error
-					}
+					return credentialsFailed(error)
 				}
-				// The remote refused the credentials: renew them and call once more, within the call's deadline.
+
 				try {
-					await untilAborted(
-						Promise.resolve(
-							options.onUnauthorized(caller, {
-								headers,
-								signal: controller.signal
-							})
-						),
-						controller.signal
-					)
-					headers = await untilAborted(
-						Promise.resolve(
-							options.headers(caller, { signal: controller.signal })
-						),
-						controller.signal
-					)
+					try {
+						return await attempt(headers)
+					} catch (error) {
+						if (
+							signal?.aborted ||
+							!options.onUnauthorized ||
+							httpStatusOf(error) !== 401
+						) {
+							throw error
+						}
+					}
+					// The remote refused the credentials: renew them and call once more, within the call's deadline.
+					try {
+						await raceAbort(
+							Promise.resolve(
+								options.onUnauthorized(caller, { headers, signal: callSignal })
+							),
+							callSignal
+						)
+						headers = await raceAbort(
+							Promise.resolve(options.headers(caller, { signal: callSignal })),
+							callSignal
+						)
+					} catch (error) {
+						return credentialsFailed(error)
+					}
+					callSignal.throwIfAborted()
+					return await attempt(headers)
 				} catch (error) {
 					if (signal?.aborted) throw error
 					options.onError?.(error, { phase: 'call', tool: name })
-					return toolError(credentialsText(name))
+					return toolError(failureText(name, error))
 				}
-				if (controller.signal.aborted) throw controller.signal.reason
-				return await attempt(headers)
-			} catch (error) {
-				if (signal?.aborted) throw error
-				options.onError?.(error, { phase: 'call', tool: name })
-				return toolError(failureText(name, error))
 			} finally {
 				clearTimeout(timer)
-				signal?.removeEventListener('abort', onCallerAbort)
 			}
 		}
 	}
@@ -409,22 +400,9 @@ async function callRemote<T>(
 	const client = new Client(CLIENT_INFO, {
 		versionNegotiation: { mode: 'auto' }
 	})
-	const work = run(client, transport)
 	try {
-		return await Promise.race([
-			work,
-			new Promise<never>((_, reject) => {
-				if (signal.aborted) {
-					reject(signal.reason)
-					return
-				}
-				signal.addEventListener('abort', () => reject(signal.reason), {
-					once: true
-				})
-			})
-		])
+		return await raceAbort(run(client, transport), signal)
 	} finally {
-		work.catch(() => {})
 		if (transport.sessionId) {
 			await transport.terminateSession().catch(() => {})
 		}
@@ -432,108 +410,56 @@ async function callRemote<T>(
 	}
 }
 
-/** `work`, or the signal's reason once it aborts, even when `work` ignores the signal. */
-async function untilAborted<T>(
-	work: Promise<T>,
-	signal: AbortSignal
-): Promise<T> {
-	if (signal.aborted) throw signal.reason
-	let onAbort: (() => void) | undefined
-	try {
-		return await Promise.race([
-			work,
-			new Promise<never>((_, reject) => {
-				onAbort = () => reject(signal.reason)
-				signal.addEventListener('abort', onAbort, { once: true })
-			})
-		])
-	} finally {
-		work.catch(() => {})
-		if (onAbort) signal.removeEventListener('abort', onAbort)
-	}
-}
-
-/** One discovery, under one deadline for the connection and every page. */
+/** One discovery, with no caller's headers, under one deadline for the connection and every page. */
 async function discoverRemote(
 	url: URL,
 	timeoutMs: number
 ): Promise<{ tools: Tool[]; instructions: string; prior: PriorDiscovery }> {
-	const transport = new StreamableHTTPClientTransport(url)
-	const client = new Client(CLIENT_INFO, {
-		versionNegotiation: { mode: 'auto' }
-	})
-	const controller = new AbortController()
+	const deadline = new AbortController()
 	const timer = setTimeout(
 		() =>
-			controller.abort(
+			deadline.abort(
 				new Error(`MCP relay discovery timed out after ${timeoutMs}ms`)
 			),
 		timeoutMs
 	)
-	const { signal } = controller
-	const options = { signal, timeout: timeoutMs }
-	const work = (async () => {
-		await client.connect(transport, options)
-
-		const listed: Tool[] = []
-		const seenCursors = new Set<string>()
-		let cursor: string | undefined
-		for (let pageCount = 0; pageCount < MAX_DISCOVERY_PAGES; pageCount += 1) {
-			const page = await client.listTools(cursor ? { cursor } : {}, options)
-			listed.push(...page.tools)
-			if (!page.nextCursor || seenCursors.has(page.nextCursor)) break
-			seenCursors.add(page.nextCursor)
-			cursor = page.nextCursor
-		}
-
-		const discover = client.getDiscoverResult()
-		return {
-			tools: listed,
-			instructions: client.getInstructions() ?? '',
-			prior: discover
-				? ({ kind: 'modern', discover } as const)
-				: ({ kind: 'legacy' } as const)
-		}
-	})()
+	const options = { signal: deadline.signal, timeout: timeoutMs }
 	try {
-		// The deadline holds even for a transport that ignores the signal.
-		return await Promise.race([
-			work,
-			new Promise<never>((_, reject) =>
-				signal.addEventListener('abort', () => reject(signal.reason), {
-					once: true
-				})
-			)
-		])
+		return await callRemote(
+			url,
+			{},
+			deadline.signal,
+			async (client, transport) => {
+				await client.connect(transport, options)
+
+				const listed: Tool[] = []
+				const seenCursors = new Set<string>()
+				let cursor: string | undefined
+				for (let pages = 0; pages < MAX_DISCOVERY_PAGES; pages += 1) {
+					const page = await client.listTools(cursor ? { cursor } : {}, options)
+					listed.push(...page.tools)
+					if (!page.nextCursor || seenCursors.has(page.nextCursor)) break
+					seenCursors.add(page.nextCursor)
+					cursor = page.nextCursor
+				}
+
+				const discover = client.getDiscoverResult()
+				return {
+					tools: listed,
+					instructions: client.getInstructions() ?? '',
+					prior: discover
+						? ({ kind: 'modern', discover } as const)
+						: ({ kind: 'legacy' } as const)
+				}
+			}
+		)
 	} finally {
 		clearTimeout(timer)
-		work.catch(() => {})
-		if (transport.sessionId) {
-			await transport.terminateSession().catch(() => {})
-		}
-		await client.close().catch(() => {})
-	}
-}
-
-/** The schema without the hidden inputs, in `properties` and in `required`. */
-function withoutInputs(
-	schema: Tool['inputSchema'],
-	names: readonly string[]
-): Tool['inputSchema'] {
-	if (names.length === 0 || !schema?.properties) return schema
-	const properties = Object.fromEntries(
-		Object.entries(schema.properties).filter(([key]) => !names.includes(key))
-	)
-	const required = schema.required?.filter((key) => !names.includes(key))
-	return {
-		...schema,
-		properties,
-		...(required && { required })
 	}
 }
 
 /** The model's arguments with the hidden inputs replaced by the caller's, for the inputs this tool's schema has. */
-async function withHiddenInputs<Caller>(
+async function fillHiddenInputs<Caller>(
 	args: Record<string, unknown> | undefined,
 	tool: Tool,
 	hidden: McpRelayOptions<Caller>['hiddenInputs'],
@@ -568,10 +494,10 @@ async function withHiddenInputs<Caller>(
  * schema that lists none or allows others, as it is.
  */
 function prunedTo(schema: unknown, value: unknown): unknown {
-	if (!isPlainObject(value) || !isPlainObject(schema)) return value
+	if (!isRecord(value) || !isRecord(schema)) return value
 	const { properties, additionalProperties } = schema
-	if (!isPlainObject(properties)) return value
-	if (additionalProperties === true || isPlainObject(additionalProperties)) {
+	if (!isRecord(properties)) return value
+	if (additionalProperties === true || isRecord(additionalProperties)) {
 		return value
 	}
 	return Object.fromEntries(
@@ -581,10 +507,6 @@ function prunedTo(schema: unknown, value: unknown): unknown {
 				: []
 		)
 	)
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-	return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
 function credentialsText(name: string) {

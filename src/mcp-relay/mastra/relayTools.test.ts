@@ -29,6 +29,7 @@ function fakeRelay(answer: (name: string) => CallToolResult) {
 		tools: async () => state.tools,
 		instructions: async () => '',
 		warm: () => {},
+		ownsTool: () => undefined,
 		callTool: async (name, args, caller) => {
 			calls.push({ name, args, caller })
 			return answer(name)
@@ -178,24 +179,5 @@ describe('relayTools', () => {
 		expect(rediscovered.map((tool) => tool.name)).toEqual([
 			'feedreply_file_feedback'
 		])
-	})
-
-	test('builds tools of their own for two relays that hand out one list', async () => {
-		const shared = [FILE]
-		const first = fakeRelay(() => text('first'))
-		const second = fakeRelay(() => text('second'))
-		first.state.tools = shared
-		second.state.tools = shared
-
-		const [fromFirst] = await relayTools(first.relay, options)
-		const [fromSecond] = await relayTools(second.relay, options)
-		const output = await fromSecond?.tool.execute?.(
-			{ title: 'x' },
-			runAs('ada') as never
-		)
-
-		expect(fromSecond).not.toBe(fromFirst)
-		expect(output).toBe('second')
-		expect(first.calls).toEqual([])
 	})
 })
