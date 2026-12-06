@@ -1,62 +1,49 @@
 /**
  * Vue bindings for a chat session: the session's state and the chat's
- * messages as refs, the screen context a page registers while it is shown,
- * the streaming word reveal, and the tool cards of a message.
+ * messages as refs, a thread's session and stored history, the composer, the
+ * attachments of the next message, and the screen context a page registers
+ * while it is shown.
  */
 
 import type { FileUIPart, UIMessage } from 'ai'
 import {
-	type Component,
 	type ComputedRef,
 	computed,
-	defineComponent,
-	Fragment,
 	getCurrentInstance,
 	getCurrentScope,
-	h,
 	type MaybeRefOrGetter,
 	onActivated,
 	onDeactivated,
 	onMounted,
 	onScopeDispose,
-	type PropType,
 	type Ref,
-	type ShallowRef,
 	shallowRef,
 	toValue,
 	watch
 } from 'vue'
 
+import {
+	DEFAULT_CHAT_THROTTLE_MS,
+	throttleChatSubscribe
+} from '../client/chat.js'
 import type {
 	AttachmentDraft,
 	AttachmentDraftOptions,
-	Card,
-	CardRegistry,
-	CardSchemas,
-	ChangeMark,
 	ChatSession,
 	ChatSessionSnapshot,
 	ChatSessions,
 	ChatSnapshot,
-	PendingApproval,
 	DraftFile,
+	PendingApproval,
 	PendingChange,
 	ScreenContextStack,
 	ScreenEntry,
-	ToolPart,
 	TurnView,
 	TurnViewOptions
 } from '../client/index.js'
-import {
-	createAttachmentDraft,
-	DEFAULT_CHAT_THROTTLE_MS,
-	isChatTurnBusy,
-	nextRevealLength,
-	pendingApproval,
-	REVEAL_STEP_MS,
-	readTurnView,
-	throttleChatSubscribe
-} from '../client/index.js'
+import { createAttachmentDraft, readTurnView } from '../client/index.js'
+import { respondToApproval } from '../client/session.js'
+import { canSendMessage } from '../client/turn.js'
 
 // TYPES
 
@@ -127,49 +114,6 @@ export interface ChatThreadRefs extends ChatSessionRefs {
 	readonly loading: ComputedRef<boolean>
 	readonly loadError: ComputedRef<unknown>
 	readonly reload: () => Promise<void>
-}
-
-/** The component for each card kind, which gets the card as its `card` prop; `silent` draws nothing and needs none. */
-export type CardComponents<S extends CardSchemas> = {
-	readonly [K in Exclude<Card<S>['kind'], 'silent'>]: Component
-}
-
-/** A run of steps as a `fold` of the app's own may give it, without `working` and `failed`. */
-type WithOptionalSummary<Item> = Item extends { readonly kind: 'steps' }
-	? Omit<Item, 'working' | 'failed'> & {
-			readonly working?: boolean
-			readonly failed?: number
-		}
-	: Item
-
-/** What `ToolParts` reads of a registry: `createCardRegistry`'s, or the app's own `fold`. */
-export interface FoldsToolParts<S extends CardSchemas> {
-	readonly fold: (
-		parts: readonly ToolPart[],
-		options?: Parameters<CardRegistry<S>['fold']>[1]
-	) => readonly WithOptionalSummary<
-		ReturnType<CardRegistry<S>['fold']>[number]
-	>[]
-}
-
-export interface ToolPartsProps<S extends CardSchemas> {
-	readonly parts: readonly ToolPart[]
-	readonly registry: FoldsToolParts<S>
-	readonly cards: CardComponents<S>
-	/** Wraps each run of steps, such as an activity list; it gets the run as its `cards` prop, with `working` and `failed`. */
-	readonly steps?: Component
-	/** The turn view's `busy`: each run of steps gets `working` and `failed` props (`fold`). */
-	readonly busy?: boolean
-	/** The turn view's `waiting`. */
-	readonly waiting?: boolean
-	/** The turn view's `changeMarks`: a step the session marked counts as `toolPartStatus` reads it. */
-	readonly changeMarks?: ReadonlyMap<string, ChangeMark>
-	/** The id of the message these parts are in. With `latestAssistantId`, an older answer ignores `busy` and `waiting`. */
-	readonly messageId?: string | undefined
-	/** The turn view's `latestAssistantId`. */
-	readonly latestAssistantId?: string | undefined
-	/** These parts end the message, so the last run of steps stays `working` while busy. */
-	readonly last?: boolean
 }
 
 export interface UseChatComposerOptions {
@@ -319,8 +263,11 @@ export function useAttachmentDraft<TFile extends DraftFile = DraftFile>(
 export function useChatThread(options: UseChatThreadOptions): ChatThreadRefs {
 	const threadId = computed(() => toValue(options.threadId))
 	const session = computed(() => options.sessions.get(threadId.value))
-	const refs = useChatSession(session, options)
 	const loading = shallowRef(false)
+	const refs = useChatSession(session, {
+		...options,
+		turnView: () => ({ ...toValue(options.turnView), loading: loading.value })
+	})
 	const loadError = shallowRef<unknown>(undefined)
 	const inComponent = getCurrentInstance() !== null
 	let mounted = !inComponent
@@ -398,20 +345,11 @@ export function useChatThread(options: UseChatThreadOptions): ChatThreadRefs {
 		})
 	}
 
-	const view = computed(() =>
-		readTurnView(
-			{ turn: refs.turn.value, changeMarks: refs.changeMarks.value },
-			{ messages: refs.messages.value, error: refs.error.value },
-			{ ...toValue(options.turnView), loading: loading.value }
-		)
-	)
-
 	return {
 		...refs,
 		threadId,
 		session,
-		view,
-		pendingApproval: computed(() => view.value.pendingApproval),
+		pendingApproval: computed(() => refs.view.value.pendingApproval),
 		loading: computed(() => loading.value),
 		loadError: computed(() => loadError.value),
 		reload
@@ -435,20 +373,13 @@ export function useChatComposer(
 ): ChatComposerRefs {
 	const text = shallowRef('')
 	const files = () => options.files?.() ?? []
-	const canSend = computed(() => {
-		if (options.uploading?.() === true) return false
-
-		const hasFiles = files().length > 0
-		// A message with files cannot be held while the turn runs, nor any with `queue: false`.
-		if (
-			(hasFiles || options.queue === false) &&
-			isChatTurnBusy(thread.turn.value)
-		) {
-			return false
-		}
-
-		return hasFiles || text.value.trim() !== ''
-	})
+	const canSend = computed(() =>
+		canSendMessage(text.value, thread.turn.value, {
+			files: files(),
+			uploading: options.uploading?.() === true,
+			...(options.queue === undefined ? {} : { queue: options.queue })
+		})
+	)
 
 	watch(
 		thread.restoredDraft,
@@ -479,23 +410,16 @@ export function useChatComposer(
 
 /**
  * Tells the chat what this page shows: on top when it mounts, again when a
- * kept-alive page is shown again, off the stack when it unmounts, deactivates,
- * or `enabled` turns false (a drawer that closed).
+ * kept-alive page is shown again, off the stack when it unmounts or
+ * deactivates.
  */
 export function useScreenContext<T>(
 	stack: ScreenContextStack<T>,
-	entry: ScreenEntry<T>,
-	options: { readonly enabled?: MaybeRefOrGetter<boolean> } = {}
+	entry: ScreenEntry<T>
 ): void {
 	nextInstanceId += 1
 	const instanceId = `screen-${nextInstanceId}`
-	const sync = () => {
-		if (toValue(options.enabled ?? true)) {
-			stack.focus(instanceId, entry)
-		} else {
-			stack.leave(instanceId)
-		}
-	}
+	const sync = () => stack.focus(instanceId, entry)
 
 	if (getCurrentInstance() === null) {
 		sync()
@@ -505,187 +429,11 @@ export function useScreenContext<T>(
 		onDeactivated(() => stack.leave(instanceId))
 	}
 
-	watch(() => toValue(options.enabled ?? true), sync)
-
 	if (getCurrentScope() !== undefined) {
 		onScopeDispose(() => stack.leave(instanceId))
 	}
 }
 
-/**
- * The part of a streaming text to show: a step of whole words every 40 ms,
- * catching up when the stream runs ahead; all of it once streaming ends.
- * Stops its timer whenever caught up so idle/paused streams burn no CPU.
- */
-export function useWordReveal(
-	text: MaybeRefOrGetter<string>,
-	streaming: MaybeRefOrGetter<boolean>
-): Readonly<ShallowRef<string>> {
-	let prevStreaming = toValue(streaming)
-	let shownLength = prevStreaming ? 0 : toValue(text).length
-	const shown = shallowRef(toValue(text).slice(0, shownLength))
-	let timer: ReturnType<typeof setInterval> | undefined
-
-	const stopTimer = () => {
-		clearInterval(timer)
-		timer = undefined
-	}
-
-	watch(
-		[() => toValue(text), () => toValue(streaming)],
-		([current, isStreaming]) => {
-			if (!isStreaming) {
-				prevStreaming = false
-				stopTimer()
-				shownLength = current.length
-				shown.value = current
-
-				return
-			}
-
-			if (!prevStreaming || current.length < shownLength) {
-				shownLength = 0
-				shown.value = ''
-			}
-			prevStreaming = true
-
-			if (nextRevealLength(current, shownLength) <= shownLength) {
-				stopTimer()
-				return
-			}
-
-			timer ??= setInterval(() => {
-				const latest = toValue(text)
-				const next = nextRevealLength(latest, shownLength)
-				if (next <= shownLength) {
-					stopTimer()
-					return
-				}
-				shownLength = next
-				shown.value = latest.slice(0, shownLength)
-				if (nextRevealLength(latest, shownLength) <= shownLength) {
-					stopTimer()
-				}
-			}, REVEAL_STEP_MS)
-		},
-		{ immediate: true }
-	)
-
-	if (getCurrentScope() !== undefined) {
-		onScopeDispose(stopTimer)
-	}
-
-	return shown
-}
-
-// COMPONENTS
-
-const ToolPartsImpl = defineComponent({
-	name: 'ToolParts',
-	props: {
-		parts: { type: Array as PropType<readonly ToolPart[]>, required: true },
-		/** Only `fold` is read, which every registry's narrower cards fit. */
-		registry: {
-			type: Object as PropType<FoldsToolParts<CardSchemas>>,
-			required: true
-		},
-		cards: {
-			type: Object as PropType<CardComponents<CardSchemas>>,
-			required: true
-		},
-		/** Wraps each run of steps, such as an activity list; it gets the run as its `cards` prop, with `working` and `failed`. */
-		steps: {
-			type: [Object, Function] as PropType<Component>,
-			default: undefined
-		},
-		busy: { type: Boolean, default: undefined },
-		waiting: { type: Boolean, default: undefined },
-		changeMarks: {
-			type: Map as PropType<ReadonlyMap<string, ChangeMark>>,
-			default: undefined
-		},
-		messageId: { type: String, default: undefined },
-		latestAssistantId: { type: String, default: undefined },
-		last: { type: Boolean, default: false }
-	},
-	setup(props) {
-		const drawCard = (card: Card<CardSchemas>) =>
-			card.kind === 'silent'
-				? null
-				: h(props.cards[card.kind] as Component, {
-						key: card.part.toolCallId,
-						card
-					})
-
-		return () =>
-			h(
-				Fragment,
-				props.registry
-					.fold(props.parts, {
-						...(props.busy === undefined ? {} : { busy: props.busy }),
-						...(props.waiting === undefined ? {} : { waiting: props.waiting }),
-						...(props.changeMarks === undefined
-							? {}
-							: { changeMarks: props.changeMarks }),
-						messageId: props.messageId,
-						latestAssistantId: props.latestAssistantId,
-						last: props.last
-					})
-					.map((item) => {
-						if (item.kind === 'card') {
-							return drawCard(item.card)
-						}
-
-						const drawn = item.cards.map(drawCard)
-
-						return props.steps === undefined
-							? h(Fragment, { key: item.key }, drawn)
-							: h(
-									props.steps,
-									{
-										key: item.key,
-										cards: item.cards,
-										working: item.working ?? false,
-										failed: item.failed ?? 0
-									},
-									() => drawn
-								)
-					})
-			)
-	}
-})
-
-/** Draws the cards of neighbouring tool parts, with each run of steps folded into `steps` when given. */
-export const ToolParts = ToolPartsImpl as unknown as new <
-	S extends CardSchemas = CardSchemas
->(
-	props: ToolPartsProps<S>
-) => {
-	$props: ToolPartsProps<S>
-}
-
 // FUNCTIONS
 
 let nextInstanceId = 0
-
-function respondToApproval(
-	session: ChatSession,
-	approvalId: string,
-	approved: boolean,
-	reason: string | undefined
-): boolean {
-	const shown = pendingApproval(
-		session.getSnapshot().turn,
-		session.chat.getSnapshot().messages
-	)
-
-	if (shown?.approvalId !== approvalId) return false
-
-	session.answerApproval({
-		approvalId,
-		approved,
-		...(reason === undefined ? {} : { reason })
-	})
-
-	return true
-}
