@@ -11,7 +11,7 @@ A release with a breaking or wiring change has upgrade notes in [UPGRADING.md](.
 * **analytics:** drop posthogGenerations and capture.batch
 * **resumable:** one eval-based thread lock, locator required with redis
 * **turn:** trim reply-suggestion plumbing, runChatTurn internals and /turn exports
-* **attachments:** drop the legacy reader, use hanzio helpers
+* **attachments:** use hanzio helpers (the `legacy` reader stays)
 * **react,vue:** drop ToolParts, Vue useWordReveal and useScreenContext enabled
 * **client:** drop unused session options and dispatcher, list exports explicitly
 * **mcp-relay:** one remote-call helper, hanzio abort helpers
@@ -31,14 +31,13 @@ A release with a breaking or wiring change has upgrade notes in [UPGRADING.md](.
 
 ### Bug Fixes
 
-* **attachments:** keep the legacy reader ([688ccc1](https://github.com/HansKristoffer/better-mastra/commit/688ccc122188ebda03e25d584c24a5d868f96d35))
 * keep three edge behaviours the refactor changed ([a2bb8de](https://github.com/HansKristoffer/better-mastra/commit/a2bb8de5371be7ad9261a2cd854d69898dd61db0))
 
 
 ### Code Refactoring
 
 * **analytics:** drop posthogGenerations and capture.batch ([4a8363c](https://github.com/HansKristoffer/better-mastra/commit/4a8363c49b8dd238f215fb3f6c92626e1a7b1878))
-* **attachments:** drop the legacy reader, use hanzio helpers ([f6230ec](https://github.com/HansKristoffer/better-mastra/commit/f6230ec5559ca2629502b0c8920d798f0857718b))
+* **attachments:** use hanzio helpers ([f6230ec](https://github.com/HansKristoffer/better-mastra/commit/f6230ec5559ca2629502b0c8920d798f0857718b))
 * **client:** drop unused session options and dispatcher, list exports explicitly ([ccaaac9](https://github.com/HansKristoffer/better-mastra/commit/ccaaac9b9ed40a183bfdd8b8ec9dd3b958b3de29))
 * **dictation:** drop unused dictation exports and test-only options ([09298d5](https://github.com/HansKristoffer/better-mastra/commit/09298d5398f6bf4642ba8d438c724ba688de95e3))
 * **dictation:** one dictation controller under thin React and Vue bindings ([47cd1b9](https://github.com/HansKristoffer/better-mastra/commit/47cd1b93dc788bffa7a9dd56de60faf44ad23eed))
