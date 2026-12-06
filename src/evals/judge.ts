@@ -6,6 +6,7 @@ import type { EvalCase, EvalTrace } from './case.js'
 import type { EvalConfig } from './config.js'
 import {
 	type EvalScorer,
+	messageText,
 	readRunOutput,
 	readRunToolCalls,
 	type ScorerRun
@@ -98,7 +99,7 @@ export type JudgeInput = {
 }
 
 /** Long tool payloads say what happened in their first part. */
-export function clip(value: unknown, max = 1500) {
+function clip(value: unknown, max = 1500) {
 	const text = typeof value === 'string' ? value : (JSON.stringify(value) ?? '')
 	return text.length > max ? `${text.slice(0, max)}…` : text
 }
@@ -351,11 +352,7 @@ export function judgeTurnOfRun(run: ScorerRun): JudgeTurn {
 	const inputMessages = run.input?.inputMessages ?? []
 	const last = inputMessages.at(-1)
 	return {
-		userText: last
-			? last.content.parts
-					.flatMap((part) => (part.type === 'text' ? [part.text] : []))
-					.join('\n')
-			: '',
+		userText: last ? messageText(last) : '',
 		replyText: output.answers.join('\n'),
 		toolCalls: readRunToolCalls(run.output).map((result) => ({
 			name: result.toolName,

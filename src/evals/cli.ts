@@ -8,7 +8,7 @@
 // TypeScript config loads.
 
 import { mkdir, readFile, stat, writeFile } from 'node:fs/promises'
-import { dirname, resolve } from 'node:path'
+import { resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { defineCli, defineCommand } from 'hanzio/cli'
 import { z } from 'zod'
@@ -16,6 +16,7 @@ import { must } from 'hanzio'
 import type { EvalCase } from './case.js'
 import { type EvalConfig, runEvalSuite, selectCases } from './config.js'
 import {
+	checkLabel,
 	compareReports,
 	type EvalReport,
 	formatModelComparison,
@@ -26,7 +27,6 @@ const runInput = z.object({
 	config: z.string().default('evals.config.ts').describe('Eval config module'),
 	suite: z.string().default('smoke').describe('Suite to run'),
 	case: z.array(z.string()).describe('Only cases whose id starts with this'),
-	tag: z.string().optional().describe('Only cases with this tag'),
 	repeats: z.number().default(3).describe('Runs per case'),
 	concurrency: z.number().default(3).describe('Cases in flight'),
 	model: z
@@ -34,10 +34,6 @@ const runInput = z.object({
 		.describe('Model to run on; several print a comparison'),
 	judge: z.boolean().default(true).describe('Score runs with the config judge'),
 	compare: z.string().optional().describe('Baseline report to compare with'),
-	output: z
-		.string()
-		.optional()
-		.describe('Report file to write; several models add -<model>'),
 	verbose: z.boolean().describe('Keep app console logs')
 })
 
@@ -53,25 +49,7 @@ async function readReport(file: string): Promise<EvalReport> {
 	return JSON.parse(await readFile(file, 'utf8'))
 }
 
-/** `--output` for one model, with the model before the extension when several run. */
-function outputFile(output: string, modelId: string, models: number) {
-	if (models === 1) return resolve(output)
-	const model = modelId.replaceAll('/', '_')
-	const dot = output.lastIndexOf('.')
-	return resolve(
-		dot > output.lastIndexOf('/')
-			? `${output.slice(0, dot)}-${model}${output.slice(dot)}`
-			: `${output}-${model}`
-	)
-}
-
-async function save(config: EvalConfig, report: EvalReport, output?: string) {
-	if (output) {
-		// Made before the write: a missing directory would lose the report of a run already paid for.
-		await mkdir(dirname(output), { recursive: true })
-		await writeFile(output, `${JSON.stringify(report, null, '\t')}\n`)
-		return output
-	}
+async function save(config: EvalConfig, report: EvalReport) {
 	const dir = resolve(config.outputDir ?? '.evals')
 	await mkdir(dir, { recursive: true })
 	const ignore = resolve(dir, '.gitignore')
@@ -108,8 +86,7 @@ async function runWith(config: EvalConfig, values: RunInput) {
 	const prefixes = values.case
 	const cases: readonly EvalCase<unknown>[] = selectCases(all, {
 		suite: values.suite,
-		prefixes,
-		...(values.tag ? { tag: values.tag } : {})
+		prefixes
 	})
 	const models = values.model.length ? values.model : [config.defaultModel]
 	const reports: EvalReport[] = []
@@ -129,9 +106,7 @@ async function runWith(config: EvalConfig, values: RunInput) {
 				console.error(`${result.pass ? 'pass' : 'FAIL'} ${testCase.id}`)
 		}).finally(restore)
 		console.log(formatReport(report))
-		const output =
-			values.output && outputFile(values.output, modelId, models.length)
-		console.log(`\n${await save(config, report, output)}\n`)
+		console.log(`\n${await save(config, report)}\n`)
 		reports.push(report)
 	}
 	if (reports.length > 1) console.log(formatModelComparison(reports))
@@ -160,9 +135,7 @@ function inspect(report: EvalReport, prefixes: readonly string[]) {
 				`\n=== ${result.caseId} #${index + 1} ${run.pass ? 'pass' : 'FAIL'}`
 			)
 			for (const check of run.checks.filter((check) => !check.pass)) {
-				console.log(
-					`  ✗ ${check.check}${check.detail ? ` (${check.detail})` : ''}`
-				)
+				console.log(`  ✗ ${checkLabel(check)}`)
 			}
 			if (run.verdict) console.log(`  judge: ${JSON.stringify(run.verdict)}`)
 			if (run.judgeError) console.log(`  judge failed: ${run.judgeError}`)

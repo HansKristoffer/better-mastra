@@ -4,7 +4,6 @@ import {
 	isRecord,
 	keyBy,
 	mapValues,
-	recordFromKeys,
 	sortBy,
 	sumBy
 } from 'hanzio'
@@ -47,6 +46,14 @@ export function percentile(values: readonly number[], rank: number) {
 	)
 }
 
+/** A failed check as the report and `inspect` print it: `check (detail)`. */
+export function checkLabel(check: EvalCheck) {
+	return check.detail ? `${check.check} (${check.detail})` : check.check
+}
+
+const passedRuns = (runs: readonly EvalRun[]) =>
+	runs.filter((run) => run.pass).length
+
 function share(part: number, whole: number) {
 	return whole === 0 ? null : part / whole
 }
@@ -83,7 +90,7 @@ export function summarize(results: readonly EvalCaseResult[]) {
 	const firstTexts = turns.flatMap((turn) =>
 		turn.firstTextMs === null ? [] : [turn.firstTextMs]
 	)
-	const passed = runs.filter((run) => run.pass).length
+	const passed = passedRuns(runs)
 
 	return {
 		runs: runs.length,
@@ -92,7 +99,7 @@ export function summarize(results: readonly EvalCaseResult[]) {
 		byBucket: mapValues(groupBy(results, 'bucket'), (bucketResults = []) => {
 			const bucketRuns = bucketResults.flatMap((result) => result.runs)
 			return {
-				passed: bucketRuns.filter((run) => run.pass).length,
+				passed: passedRuns(bucketRuns),
 				runs: bucketRuns.length
 			}
 		}),
@@ -128,7 +135,7 @@ const dollars = (value: number | null) =>
 
 /** PASS when every repeat passed, FAIL when none did, FLAKY between. */
 export function caseMark(result: EvalCaseResult) {
-	const passed = result.runs.filter((run) => run.pass).length
+	const passed = passedRuns(result.runs)
 	return passed === result.runs.length
 		? 'PASS'
 		: passed === 0
@@ -137,18 +144,12 @@ export function caseMark(result: EvalCaseResult) {
 }
 
 function caseLine(result: EvalCaseResult) {
-	const passed = result.runs.filter((run) => run.pass).length
-	const failures = [
-		...new Set(
-			result.runs.flatMap((run) =>
-				run.checks
-					.filter((check) => !check.pass)
-					.map((check) =>
-						check.detail ? `${check.check} (${check.detail})` : check.check
-					)
-			)
+	const passed = passedRuns(result.runs)
+	const failures = getUniqueValues(
+		result.runs.flatMap((run) =>
+			run.checks.filter((check) => !check.pass).map(checkLabel)
 		)
-	]
+	)
 	return [
 		`${caseMark(result).padEnd(5)} ${passed}/${result.runs.length}  ${result.caseId}`,
 		...failures.map((failure) => `        - ${failure}`)
@@ -178,9 +179,7 @@ export function formatReport(report: EvalReport) {
 }
 
 const passCount = (result: EvalCaseResult | undefined) =>
-	result
-		? `${result.runs.filter((run) => run.pass).length}/${result.runs.length}`
-		: '-'
+	result ? `${passedRuns(result.runs)}/${result.runs.length}` : '-'
 
 /**
  * The before/after table a PR carries: the summary rows, then every case
@@ -261,45 +260,4 @@ export function formatModelComparison(reports: readonly EvalReport[]) {
 	]
 		.map((cells) => `| ${cells.join(' | ')} |`)
 		.join('\n')
-}
-
-/**
- * Precision and recall per label of labelled runs (what a memory extractor
- * kept against what it should keep), plus how often the kept set agrees.
- */
-export function scoreLabels<L extends string>(
-	labels: readonly L[],
-	runs: readonly { id: string; expected: readonly L[]; kept: readonly L[] }[]
-) {
-	const agrees = (run: (typeof runs)[number]) => {
-		const kept = new Set(run.kept)
-		const expected = new Set(run.expected)
-		if (kept.size !== expected.size) return false
-		for (const label of kept) {
-			if (!expected.has(label)) return false
-		}
-		return true
-	}
-	const shareOr0 = (part: number, whole: number) => share(part, whole) ?? 0
-	return {
-		runs: runs.length,
-		keepRate: shareOr0(
-			runs.filter((run) => run.kept.length > 0).length,
-			runs.length
-		),
-		agreement: shareOr0(runs.filter(agrees).length, runs.length),
-		labels: recordFromKeys(labels, (label) => {
-			const kept = runs.filter((run) => run.kept.includes(label))
-			const shouldKeep = runs.filter((run) => run.expected.includes(label))
-			const correct = kept.filter((run) => run.expected.includes(label))
-			return {
-				kept: kept.length,
-				shouldKeep: shouldKeep.length,
-				keptCorrectly: correct.length,
-				precision: share(correct.length, kept.length),
-				recall: share(correct.length, shouldKeep.length)
-			}
-		}),
-		failures: runs.filter((run) => !agrees(run))
-	}
 }

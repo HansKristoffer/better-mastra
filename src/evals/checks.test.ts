@@ -138,6 +138,19 @@ describe('the eval checks', () => {
 		).toEqual(['replies in da', 'says Acme, never Old Name'])
 	})
 
+	test('a global reply rule fails every reply that matches, not every other one', () => {
+		const rule = { check: 'never Old Name', pattern: /old name/gi }
+		const run = trace('Old Name here, and you had 42 conversations.')
+		const passes = [1, 2].map(
+			() =>
+				checkTrace(baseCase, run, { forbidReply: [rule] }).find(
+					(check) => check.check === rule.check
+				)?.pass
+		)
+
+		expect(passes).toEqual([false, false])
+	})
+
 	test('a language check is named by its label when the app gives one', () => {
 		const labelled = checkTrace(
 			{ ...baseCase, language: 'da' },

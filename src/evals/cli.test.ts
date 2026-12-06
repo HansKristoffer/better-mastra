@@ -82,13 +82,11 @@ Options:
   --config <string>       Eval config module (default: "evals.config.ts")
   --suite <string>        Suite to run (default: "smoke")
   --case <string>...      Only cases whose id starts with this
-  --tag <string>          Only cases with this tag
   --repeats <number>      Runs per case (default: 3)
   --concurrency <number>  Cases in flight (default: 3)
   --model <string>...     Model to run on; several print a comparison
   --[no-]judge            Score runs with the config judge (default: true)
   --compare <string>      Baseline report to compare with
-  --output <string>       Report file to write; several models add -<model>
   --verbose               Keep app console logs
   -h, --help              Show help
 `)

@@ -244,14 +244,8 @@ export function answerRuleChecks(
 		})
 	}
 	for (const rule of options.forbidReply ?? []) {
-		const pattern =
-			rule.pattern.global || rule.pattern.sticky
-				? new RegExp(
-						rule.pattern.source,
-						rule.pattern.flags.replace(/[gy]/g, '')
-					)
-				: rule.pattern
-		checks.push({ check: rule.check, pass: !pattern.test(reply) })
+		// `search` ignores a `g` or `y` flag and `lastIndex`, so a rule reads every reply alike.
+		checks.push({ check: rule.check, pass: reply.search(rule.pattern) === -1 })
 	}
 
 	if (options.isClientAction) {

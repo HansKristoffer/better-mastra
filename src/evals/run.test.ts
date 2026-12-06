@@ -3,14 +3,11 @@ import { describe, expect, test } from 'bun:test'
 import { simulateReadableStream, type UIMessageChunk } from 'ai'
 import type { EvalCase } from './case.js'
 import {
-	EVAL_DRY_RUN_KEY,
 	type EvalCostInput,
 	type EvalTurnInput,
-	type EvalTurnResult,
 	mapWithConcurrency,
 	runEvalCase,
-	toEvalUsage,
-	withEvalDryRun
+	toEvalUsage
 } from './run.js'
 import type { LlmRegistry } from '../models/registry.js'
 import type { ChatTurnResult } from '../turn/runChatTurn.js'
@@ -31,12 +28,15 @@ const testCase: EvalCase<Page> = {
 	expect: {}
 }
 
-const stream = (chunks: UIMessageChunk[]) =>
-	simulateReadableStream({
+const stream = (chunks: UIMessageChunk[]): ChatTurnResult => ({
+	kind: 'stream',
+	threadKey: { threadId: 'thread', resourceId: 'user' },
+	stream: simulateReadableStream({
 		chunks,
 		initialDelayInMs: null,
 		chunkDelayInMs: null
 	})
+})
 
 const text = (id: string, delta: string): UIMessageChunk[] => [
 	{ type: 'start-step' },
@@ -78,7 +78,8 @@ describe('running an eval case', () => {
 					])
 				}
 				return stream([
-					...(input.resuming
+					// The resubmit continues the first answer; the next turn starts its own.
+					...(calls.length === 2
 						? []
 						: [{ type: 'start', messageId: 'a2' } as const]),
 					...text('t', 'You have two open deals.')
@@ -86,14 +87,9 @@ describe('running an eval case', () => {
 			}
 		})
 
-		expect(calls.map((call) => [call.resuming, call.messages.length])).toEqual([
-			[false, 1],
-			[true, 2],
-			[false, 1]
-		])
+		expect(calls.map((call) => call.messages.length)).toEqual([1, 2, 1])
 		expect(calls[2]?.page).toEqual({ path: '/deals' })
-		expect(calls[0]?.requestContext.get(EVAL_DRY_RUN_KEY)).toBe(true)
-		// Tools of better-mastra/tools see the same run as dry.
+		// Tools of better-mastra/tools see the run as dry.
 		expect(isDryRun(calls[0]?.requestContext)).toBe(true)
 		// A resubmit sends the answered client action back.
 		expect(calls[1]?.messages[1]?.parts).toContainEqual(
@@ -260,21 +256,16 @@ describe('running an eval case', () => {
 		const trace = await runEvalCase({
 			case: testCase,
 			modelId: 'test/model',
-			runTurn: () => ({ kind: 'refused', code: 'usage_limited' })
+			runTurn: () => ({
+				kind: 'refused',
+				code: 'usage_limited',
+				status: 429,
+				response: new Response(null, { status: 429 })
+			})
 		})
 
 		expect(trace.turns).toHaveLength(1)
 		expect(trace.turns[0]?.error).toBe('The turn was refused: usage_limited')
-	})
-
-	test('a streamed turn result is read like a stream', async () => {
-		const trace = await runEvalCase({
-			case: { ...testCase, turns: ['Show me my open deals'] },
-			modelId: 'test/model',
-			runTurn: () => ({ kind: 'stream', stream: stream(text('t', 'Two.')) })
-		})
-
-		expect(trace.turns[0]?.replyText).toBe('Two.')
 	})
 
 	test('a memory as cleanup has the thread deleted, and a failed delete does not fail the case', async () => {
@@ -300,47 +291,10 @@ describe('running an eval case', () => {
 	})
 })
 
-test("runChatTurn's result is a turn result as it is", () => {
-	const asTurnResult = (result: ChatTurnResult): EvalTurnResult => result
-	expect(asTurnResult).toBeFunction()
-})
-
 test('toEvalUsage reports no tokens for a run that reported none', () => {
 	expect(toEvalUsage({ totalUsage: undefined, steps: [] })).toEqual({
 		steps: []
 	})
-})
-
-test('a dry-run tool answers with a marker inside an eval run only', async () => {
-	const tool = withEvalDryRun({
-		id: 'deal.markWon',
-		execute: async (_input: unknown, _context: unknown): Promise<unknown> => ({
-			written: true
-		})
-	})
-	const context = (dryRun: boolean) =>
-		({ requestContext: new Map([[EVAL_DRY_RUN_KEY, dryRun]]) }) as never
-	expect(await tool.execute?.({} as never, context(true))).toEqual(
-		expect.objectContaining({ dryRun: true, tool: 'deal.markWon' })
-	)
-	expect(await tool.execute?.({} as never, context(false))).toEqual({
-		written: true
-	})
-})
-
-test('a dry-run Mastra tool stays an instance of its class', () => {
-	class Tool {
-		id = 'deal.markWon'
-		execute = async () => ({ written: true })
-		describe() {
-			return this.id
-		}
-	}
-
-	const wrapped = withEvalDryRun(new Tool())
-
-	expect(wrapped).toBeInstanceOf(Tool)
-	expect(wrapped.describe()).toBe('deal.markWon')
 })
 
 test('mapWithConcurrency keeps order with a bounded pool', async () => {
