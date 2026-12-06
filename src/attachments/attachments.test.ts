@@ -421,9 +421,41 @@ describe('toFileParts and storedOf', () => {
 		expect(attachments.toFileParts(message)).toBe(message)
 	})
 
-	test('reads no attachment from a part without one', () => {
-		const { attachments } = setup()
+	test('reads metadata stored before adoption through legacy', () => {
+		const { attachments } = setup({
+			legacy: (stored) => {
+				const old = stored as Record<string, string>
+				return old.assetId
+					? {
+							id: old.assetId,
+							name: old.filename ?? 'file',
+							mediaType: old.mediaType ?? '',
+							kind: old.kind === 'image' ? 'image' : 'document'
+						}
+					: null
+			}
+		})
+		const part = {
+			type: 'text' as const,
+			text: '[Attached image]',
+			providerMetadata: {
+				hugsi: {
+					attachment: {
+						assetId: 'old1',
+						filename: 'Old.png',
+						mediaType: 'image/png',
+						kind: 'image'
+					}
+				}
+			}
+		}
 
+		expect(attachments.storedOf(part)).toEqual({
+			id: 'old1',
+			name: 'Old.png',
+			mediaType: 'image/png',
+			kind: 'image'
+		})
 		expect(
 			attachments.storedOf({ type: 'text', providerMetadata: { hugsi: {} } })
 		).toBeNull()

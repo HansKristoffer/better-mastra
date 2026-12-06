@@ -117,6 +117,8 @@ export interface ChatAttachmentsOptions<TContext> {
 	/** How long the images of one model call may take to read (default 20 s). */
 	readonly imageTimeoutMs?: number
 	readonly logger?: AttachmentLogger
+	/** Reads metadata an earlier version of your code stored under the namespace, for threads stored before you adopted this. */
+	readonly legacy?: (stored: unknown) => StoredAttachment | null
 }
 
 export interface ChatAttachments<TContext> {
@@ -273,8 +275,11 @@ export function defineChatAttachments<TContext>(
 
 	function attachmentOf(metadata: unknown): StoredAttachment | null {
 		const stored = isRecord(metadata) ? metadata[namespace] : undefined
+		const value = isRecord(stored) ? stored.attachment : undefined
 
-		return isRecord(stored) ? parseStored(stored.attachment) : null
+		if (value === undefined) return null
+
+		return parseStored(value) ?? options.legacy?.(value) ?? null
 	}
 
 	function withoutNamespace(part: Part): Part {
