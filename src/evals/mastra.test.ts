@@ -22,8 +22,7 @@ const GROCERIES: EvalCase = {
 	expect: {
 		tools: ['transaction_getSummary'],
 		forbidTools: ['electricity_getPrices']
-	},
-	tags: ['spending']
+	}
 }
 
 function answer(

@@ -24,7 +24,6 @@ export type EvalCase<
 	 */
 	turns: readonly (string | { text: string; page: Page })[]
 	expect: EvalExpectation
-	tags?: readonly string[]
 }
 
 /** Tool names are matched after the checks' `toolName` normalizer. */
