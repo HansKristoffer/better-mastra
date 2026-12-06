@@ -16,6 +16,7 @@ import { must } from 'hanzio'
 import type { EvalCase } from './case.js'
 import { type EvalConfig, runEvalSuite, selectCases } from './config.js'
 import {
+	checkLabel,
 	compareReports,
 	type EvalReport,
 	formatModelComparison,
@@ -160,9 +161,7 @@ function inspect(report: EvalReport, prefixes: readonly string[]) {
 				`\n=== ${result.caseId} #${index + 1} ${run.pass ? 'pass' : 'FAIL'}`
 			)
 			for (const check of run.checks.filter((check) => !check.pass)) {
-				console.log(
-					`  ✗ ${check.check}${check.detail ? ` (${check.detail})` : ''}`
-				)
+				console.log(`  ✗ ${checkLabel(check)}`)
 			}
 			if (run.verdict) console.log(`  judge: ${JSON.stringify(run.verdict)}`)
 			if (run.judgeError) console.log(`  judge failed: ${run.judgeError}`)

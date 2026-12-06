@@ -15,10 +15,11 @@ import type { Mastra } from '@mastra/core/mastra'
 import type {
 	DatasetItem,
 	DatasetItemPayload,
-	DatasetItemToolMock
+	DatasetItemToolMock,
+	ListDatasetItemsOutput
 } from '@mastra/core/storage'
 import { isRecord, stableStringify, typedSwitch } from 'hanzio'
-import type { EvalToolCall, EvalTrace } from './case.js'
+import { type EvalToolCall, type EvalTrace, emptyTurn } from './case.js'
 
 /** The scorer type `runEvals` and experiments take. */
 // biome-ignore lint/suspicious/noExplicitAny: runEvals and experiments take MastraScorer<any, any, any, any>, which a narrower scorer type does not satisfy
@@ -144,6 +145,13 @@ export function readRunToolCalls(
 	return toolCallsOf(uniqueMessages(output)).map(({ result }) => result)
 }
 
+function answersOf(messages: readonly MastraDBMessage[]) {
+	return messages
+		.filter((message) => message.role === 'assistant')
+		.map(answerText)
+		.filter((answer) => answer.trim() !== '')
+}
+
 /**
  * What scorers read from a run: the answers in order, the tools called
  * (failed and waiting calls included), each successful tool result with the
@@ -154,10 +162,7 @@ export function readRunOutput(output: readonly MastraDBMessage[]) {
 	const messages = uniqueMessages(output)
 	const calls = toolCallsOf(messages).map(({ result }) => result)
 	return {
-		answers: messages
-			.filter((message) => message.role === 'assistant')
-			.map(answerText)
-			.filter((answer) => answer.trim() !== ''),
+		answers: answersOf(messages),
 		calledTools: calls.map((call) => call.toolName),
 		toolResults: calls.filter((call) => !call.isError && !call.isWaiting),
 		failedCalls: calls.filter((call) => call.isError),
@@ -167,33 +172,25 @@ export function readRunOutput(output: readonly MastraDBMessage[]) {
 
 /** A scorer run as a one-turn trace, so the hard checks score Mastra runs too. */
 export function traceOfRun(run: ScorerRun, modelId = 'unknown'): EvalTrace {
-	const output = readRunOutput(run.output)
-	const calls = toolCallsOf(uniqueMessages(run.output)).map(
-		({ part, result }): EvalToolCall => ({
-			name: result.toolName,
-			state: part.toolInvocation.state,
-			input: result.input,
-			output: result.output ?? null,
-			errorText: result.isError ? result.displayText : null
-		})
-	)
+	const messages = uniqueMessages(run.output)
+	const calls = toolCallsOf(messages)
 	return {
 		caseId: '',
 		modelId,
 		turns: [
 			{
-				userText: '',
-				replyText: output.answers.join('\n'),
-				toolCalls: calls,
-				heldForApproval: output.waitingCalls.map((call) => call.toolName),
-				error: null,
-				firstTextMs: null,
-				durationMs: 0,
-				steps: 0,
-				inputTokens: 0,
-				cacheReadTokens: 0,
-				cacheWriteTokens: 0,
-				outputTokens: 0,
+				...emptyTurn(''),
+				replyText: answersOf(messages).join('\n'),
+				toolCalls: calls.map(({ part, result }): EvalToolCall => ({
+					name: result.toolName,
+					state: part.toolInvocation.state,
+					input: result.input,
+					output: result.output ?? null,
+					errorText: result.isError ? result.displayText : null
+				})),
+				heldForApproval: calls
+					.filter(({ result }) => result.isWaiting)
+					.map(({ result }) => result.toolName),
 				costUsd: null
 			}
 		]
@@ -229,33 +226,17 @@ export async function listDatasetItems(
 	dataset: Dataset
 ): Promise<DatasetItem[]> {
 	const { version } = await dataset.getDetails()
-	const first = await dataset.listItems({
-		version,
-		page: 0,
-		perPage: DATASET_PAGE_SIZE
-	})
-	if (Array.isArray(first)) return first
-
-	const all = [...first.items]
-	let page = 0
-	let hasMore = first.pagination?.hasMore === true
-
-	while (hasMore && page < MAX_DATASET_PAGES) {
-		page += 1
-		const next = await dataset.listItems({
+	const all: DatasetItem[] = []
+	for (let page = 0; page <= MAX_DATASET_PAGES; page += 1) {
+		// With `page` and `perPage` Mastra always answers with the paginated shape.
+		const { items, pagination } = (await dataset.listItems({
 			version,
 			page,
 			perPage: DATASET_PAGE_SIZE
-		})
-		if (Array.isArray(next)) {
-			all.push(...next)
-			break
-		}
-		if (next.items.length === 0) break
-		all.push(...next.items)
-		hasMore = next.pagination?.hasMore === true
+		})) as ListDatasetItemsOutput
+		all.push(...items)
+		if (items.length === 0 || pagination?.hasMore !== true) break
 	}
-
 	return all
 }
 
@@ -318,7 +299,7 @@ export async function syncDataset(
 	}
 }
 
-function messageText(message: MastraDBMessage) {
+export function messageText(message: MastraDBMessage) {
 	return message.content.parts
 		.flatMap((part) => (part.type === 'text' ? [part.text] : []))
 		.join('\n')

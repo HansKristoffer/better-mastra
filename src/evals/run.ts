@@ -14,11 +14,13 @@ import {
 	type EvalCase,
 	type EvalToolCall,
 	type EvalTrace,
-	type EvalTurn
+	type EvalTurn,
+	emptyTurn
 } from './case.js'
 import type { LlmUsageTotals } from '../models/pricing.js'
 import type { LlmCost } from '../models/route.js'
 import { markDryRun } from '../tools/dryRun.js'
+import type { ChatTurnResult } from '../turn/runChatTurn.js'
 import { type RunUsage, readStreamTextUsage } from '../usage/stream.js'
 
 /** Token usage of one model call or one turn, as the turn reports it. */
@@ -67,23 +69,13 @@ export type EvalCostInput = Omit<EvalUsage, 'steps'> & {
 	readonly usage: LlmUsageTotals
 }
 
-/** What a turn that may refuse returns, such as `runChatTurn`'s `ChatTurnResult`. */
-export type EvalTurnResult =
-	| { readonly kind: 'refused'; readonly code: string }
-	| {
-			readonly kind: 'stream'
-			readonly stream: ReadableStream<UIMessageChunk>
-	  }
-
 export type EvalTurnInput<C> = {
-	testCase: C
 	threadId: string
 	/**
 	 * A new user turn sends only its message; a resume after client actions
 	 * sends the whole thread, as the clients do.
 	 */
 	messages: UIMessage[]
-	resuming: boolean
 	page: C extends EvalCase<infer Page> ? Page | undefined : unknown
 	/** Holds the dry-run key; pass it (or its entries) to the agent. */
 	requestContext: RequestContext
@@ -92,20 +84,10 @@ export type EvalTurnInput<C> = {
 	reportUsage: (usage: EvalUsage) => void
 }
 
-/**
- * The app's production turn: anything that returns the turn's UI message
- * stream, or a `ChatTurnResult`, whose refusal fails the turn with its code.
- */
-export type EvalTurnRunner<C> = (
-	input: EvalTurnInput<C>
-) =>
-	| ReadableStream<UIMessageChunk>
-	| EvalTurnResult
-	| Promise<ReadableStream<UIMessageChunk> | EvalTurnResult>
-
 export type RunEvalCaseOptions<C extends EvalCase<unknown>> = {
 	case: C
-	runTurn: EvalTurnRunner<C>
+	/** The app's production turn, such as `runChatTurn`; a refusal fails the turn with its code. */
+	runTurn: (input: EvalTurnInput<C>) => ChatTurnResult | Promise<ChatTurnResult>
 	modelId: string
 	/**
 	 * Answers a tool call the way the browser or app would (a page action),
@@ -121,39 +103,50 @@ export type RunEvalCaseOptions<C extends EvalCase<unknown>> = {
 		modelId: string
 	) => number | null | LlmCost | Promise<number | null | LlmCost>
 	/**
-	 * Called after the last turn, e.g. to delete the thread. A memory has its
-	 * thread deleted, and a delete that fails is left to the retention sweep.
+	 * The memory whose thread is deleted after the last turn; a delete that
+	 * fails is left to the retention sweep.
 	 */
-	cleanup?:
-		| ((threadId: string) => unknown)
-		| { deleteThread(threadId: string): Promise<unknown> }
+	cleanup?: { deleteThread(threadId: string): Promise<unknown> }
 	instructionFacts?: unknown
-	/** Client-action round trips one turn may take, like the clients' 8. */
-	maxResubmits?: number
-	/** A request that has not finished by now is a failure, not a slow pass. */
-	timeoutMs?: number
 }
+
+/** Client-action round trips one turn may take, like the clients' 8. */
+const MAX_RESUBMITS = 8
+/** A request that has not finished by now is a failure, not a slow pass. */
+const TURN_TIMEOUT_MS = 120_000
 
 type ToolPart = Extract<UIMessage['parts'][number], { toolCallId: string }>
 
-function toolParts(message: UIMessage | undefined): ToolPart[] {
-	return (message?.parts ?? []).filter(isToolUIPart) as ToolPart[]
+function toolParts(message: UIMessage): ToolPart[] {
+	return message.parts.filter(isToolUIPart) as ToolPart[]
 }
 
-function replyText(message: UIMessage | undefined) {
-	return (message?.parts ?? [])
+function textOf(message: UIMessage) {
+	return message.parts
 		.flatMap((part) => (isTextUIPart(part) ? [part.text] : []))
 		.join('')
 		.trim()
 }
 
-export function toEvalToolCall(part: ToolPart): EvalToolCall {
+function toEvalToolCall(part: ToolPart): EvalToolCall {
 	return {
 		name: getToolName(part),
 		state: part.state,
 		input: part.input ?? null,
 		output: 'output' in part ? (part.output ?? null) : null,
 		errorText: 'errorText' in part ? (part.errorText ?? null) : null
+	}
+}
+
+/** What the assistant's messages said and did: the reply, every tool call, and the calls held for the user's approval. */
+export function readAnswer(messages: readonly UIMessage[]) {
+	const toolCalls = messages.flatMap(toolParts).map(toEvalToolCall)
+	return {
+		replyText: messages.map(textOf).join('\n').trim(),
+		toolCalls,
+		heldForApproval: toolCalls
+			.filter((call) => call.state === 'approval-requested')
+			.map((call) => call.name)
 	}
 }
 
@@ -171,24 +164,6 @@ function keepLatest(transcript: UIMessage[], assistant: UIMessage) {
 	transcript.push(assistant)
 }
 
-function emptyTurn(userText: string): EvalTurn {
-	return {
-		userText,
-		replyText: '',
-		toolCalls: [],
-		heldForApproval: [],
-		error: null,
-		firstTextMs: null,
-		durationMs: 0,
-		steps: 0,
-		inputTokens: 0,
-		cacheReadTokens: 0,
-		cacheWriteTokens: 0,
-		outputTokens: 0,
-		costUsd: 0
-	}
-}
-
 /**
  * Runs one case through the app's production turn on a fresh thread. A stub
  * client answers client actions and resubmits; an approval card ends the turn
@@ -199,8 +174,6 @@ export async function runEvalCase<C extends EvalCase<unknown>>(
 	options: RunEvalCaseOptions<C>
 ): Promise<EvalTrace> {
 	const testCase = options.case
-	const maxResubmits = options.maxResubmits ?? 8
-	const timeoutMs = options.timeoutMs ?? 120_000
 	const threadId = crypto.randomUUID()
 	const requestContext = new RequestContext()
 	markDryRun(requestContext)
@@ -215,29 +188,29 @@ export async function runEvalCase<C extends EvalCase<unknown>>(
 			transcript.push(userMessage(text))
 			let assistant: UIMessage | undefined
 
-			for (let round = 0; round <= maxResubmits; round += 1) {
+			for (let round = 0; round <= MAX_RESUBMITS; round += 1) {
 				const usage: EvalUsage[] = []
 				const controller = new AbortController()
-				const timer = setTimeout(() => controller.abort(), timeoutMs)
+				const timer = setTimeout(() => controller.abort(), TURN_TIMEOUT_MS)
 				const abortSignal = controller.signal
 				const resuming = round > 0
 				const startedAt = performance.now()
 				let firstTextAt: number | null = null
 				try {
 					const result = await options.runTurn({
-						testCase,
 						threadId,
 						messages: resuming
 							? currentUserTurn(transcript)
 							: transcript.slice(-1),
-						resuming,
 						page: page as EvalTurnInput<C>['page'],
 						requestContext,
 						abortSignal,
 						reportUsage: (record) => usage.push(record)
 					})
-					const stream = turnStream(result)
-					const observed = stream.pipeThrough(
+					if (result.kind === 'refused') {
+						throw new Error(`The turn was refused: ${result.code}`)
+					}
+					const observed = result.stream.pipeThrough(
 						new TransformStream<UIMessageChunk, UIMessageChunk>({
 							transform(chunk, controller) {
 								if (chunk.type === 'start-step') turn.steps += 1
@@ -259,7 +232,7 @@ export async function runEvalCase<C extends EvalCase<unknown>>(
 					}
 				} catch (error) {
 					turn.error = abortSignal.aborted
-						? `timed out after ${timeoutMs / 1000}s`
+						? `timed out after ${TURN_TIMEOUT_MS / 1000}s`
 						: getErrorMessage(error)
 				} finally {
 					clearTimeout(timer)
@@ -285,11 +258,8 @@ export async function runEvalCase<C extends EvalCase<unknown>>(
 				}
 				if (turn.error || !assistant) break
 
-				const parts = toolParts(assistant)
-				turn.heldForApproval = parts
-					.filter((part) => part.state === 'approval-requested')
-					.map((part) => getToolName(part))
-				const answered = parts.flatMap((part) => {
+				turn.heldForApproval = readAnswer([assistant]).heldForApproval
+				const answered = toolParts(assistant).flatMap((part) => {
 					if (part.state !== 'input-available') return []
 					const output = options.answerClientAction?.(
 						{ name: getToolName(part), input: part.input },
@@ -305,20 +275,21 @@ export async function runEvalCase<C extends EvalCase<unknown>>(
 				}
 				keepLatest(transcript, assistant)
 
-				if (round === maxResubmits) {
-					turn.error = `exceeded ${maxResubmits} client-action round trips`
+				if (round === MAX_RESUBMITS) {
+					turn.error = `exceeded ${MAX_RESUBMITS} client-action round trips`
 				}
 			}
 
-			if (assistant) keepLatest(transcript, assistant)
-			turn.replyText = replyText(assistant)
-			turn.toolCalls = toolParts(assistant).map(toEvalToolCall)
+			if (assistant) {
+				keepLatest(transcript, assistant)
+				const { replyText, toolCalls } = readAnswer([assistant])
+				turn.replyText = replyText
+				turn.toolCalls = toolCalls
+			}
 			if (turn.error) break
 		}
 	} finally {
-		const cleanup = options.cleanup
-		if (typeof cleanup === 'function') await cleanup(threadId)
-		else await cleanup?.deleteThread(threadId).catch(() => {})
+		await options.cleanup?.deleteThread(threadId).catch(() => {})
 	}
 
 	return {
@@ -329,14 +300,6 @@ export async function runEvalCase<C extends EvalCase<unknown>>(
 			: { instructionFacts: options.instructionFacts }),
 		turns
 	}
-}
-
-function turnStream(result: ReadableStream<UIMessageChunk> | EvalTurnResult) {
-	if (!('kind' in result)) return result
-	if (result.kind === 'refused') {
-		throw new Error(`The turn was refused: ${result.code}`)
-	}
-	return result.stream
 }
 
 function costInput(record: EvalUsage, modelId: string): EvalCostInput {

@@ -46,6 +46,14 @@ export function percentile(values: readonly number[], rank: number) {
 	)
 }
 
+/** A failed check as the report and `inspect` print it: `check (detail)`. */
+export function checkLabel(check: EvalCheck) {
+	return check.detail ? `${check.check} (${check.detail})` : check.check
+}
+
+const passedRuns = (runs: readonly EvalRun[]) =>
+	runs.filter((run) => run.pass).length
+
 function share(part: number, whole: number) {
 	return whole === 0 ? null : part / whole
 }
@@ -82,7 +90,7 @@ export function summarize(results: readonly EvalCaseResult[]) {
 	const firstTexts = turns.flatMap((turn) =>
 		turn.firstTextMs === null ? [] : [turn.firstTextMs]
 	)
-	const passed = runs.filter((run) => run.pass).length
+	const passed = passedRuns(runs)
 
 	return {
 		runs: runs.length,
@@ -91,7 +99,7 @@ export function summarize(results: readonly EvalCaseResult[]) {
 		byBucket: mapValues(groupBy(results, 'bucket'), (bucketResults = []) => {
 			const bucketRuns = bucketResults.flatMap((result) => result.runs)
 			return {
-				passed: bucketRuns.filter((run) => run.pass).length,
+				passed: passedRuns(bucketRuns),
 				runs: bucketRuns.length
 			}
 		}),
@@ -127,7 +135,7 @@ const dollars = (value: number | null) =>
 
 /** PASS when every repeat passed, FAIL when none did, FLAKY between. */
 export function caseMark(result: EvalCaseResult) {
-	const passed = result.runs.filter((run) => run.pass).length
+	const passed = passedRuns(result.runs)
 	return passed === result.runs.length
 		? 'PASS'
 		: passed === 0
@@ -136,18 +144,12 @@ export function caseMark(result: EvalCaseResult) {
 }
 
 function caseLine(result: EvalCaseResult) {
-	const passed = result.runs.filter((run) => run.pass).length
-	const failures = [
-		...new Set(
-			result.runs.flatMap((run) =>
-				run.checks
-					.filter((check) => !check.pass)
-					.map((check) =>
-						check.detail ? `${check.check} (${check.detail})` : check.check
-					)
-			)
+	const passed = passedRuns(result.runs)
+	const failures = getUniqueValues(
+		result.runs.flatMap((run) =>
+			run.checks.filter((check) => !check.pass).map(checkLabel)
 		)
-	]
+	)
 	return [
 		`${caseMark(result).padEnd(5)} ${passed}/${result.runs.length}  ${result.caseId}`,
 		...failures.map((failure) => `        - ${failure}`)
@@ -177,9 +179,7 @@ export function formatReport(report: EvalReport) {
 }
 
 const passCount = (result: EvalCaseResult | undefined) =>
-	result
-		? `${result.runs.filter((run) => run.pass).length}/${result.runs.length}`
-		: '-'
+	result ? `${passedRuns(result.runs)}/${result.runs.length}` : '-'
 
 /**
  * The before/after table a PR carries: the summary rows, then every case

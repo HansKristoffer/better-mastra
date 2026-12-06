@@ -88,6 +88,24 @@ export type EvalTurn = {
 	costUsd: number | null
 }
 
+export function emptyTurn(userText: string): EvalTurn {
+	return {
+		userText,
+		replyText: '',
+		toolCalls: [],
+		heldForApproval: [],
+		error: null,
+		firstTextMs: null,
+		durationMs: 0,
+		steps: 0,
+		inputTokens: 0,
+		cacheReadTokens: 0,
+		cacheWriteTokens: 0,
+		outputTokens: 0,
+		costUsd: 0
+	}
+}
+
 export type EvalTrace = {
 	caseId: string
 	modelId: string

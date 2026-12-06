@@ -5,7 +5,6 @@ import type { EvalCase } from './case.js'
 import {
 	type EvalCostInput,
 	type EvalTurnInput,
-	type EvalTurnResult,
 	mapWithConcurrency,
 	runEvalCase,
 	toEvalUsage
@@ -29,12 +28,15 @@ const testCase: EvalCase<Page> = {
 	expect: {}
 }
 
-const stream = (chunks: UIMessageChunk[]) =>
-	simulateReadableStream({
+const stream = (chunks: UIMessageChunk[]): ChatTurnResult => ({
+	kind: 'stream',
+	threadKey: { threadId: 'thread', resourceId: 'user' },
+	stream: simulateReadableStream({
 		chunks,
 		initialDelayInMs: null,
 		chunkDelayInMs: null
 	})
+})
 
 const text = (id: string, delta: string): UIMessageChunk[] => [
 	{ type: 'start-step' },
@@ -76,7 +78,8 @@ describe('running an eval case', () => {
 					])
 				}
 				return stream([
-					...(input.resuming
+					// The resubmit continues the first answer; the next turn starts its own.
+					...(calls.length === 2
 						? []
 						: [{ type: 'start', messageId: 'a2' } as const]),
 					...text('t', 'You have two open deals.')
@@ -84,11 +87,7 @@ describe('running an eval case', () => {
 			}
 		})
 
-		expect(calls.map((call) => [call.resuming, call.messages.length])).toEqual([
-			[false, 1],
-			[true, 2],
-			[false, 1]
-		])
+		expect(calls.map((call) => call.messages.length)).toEqual([1, 2, 1])
 		expect(calls[2]?.page).toEqual({ path: '/deals' })
 		// Tools of better-mastra/tools see the run as dry.
 		expect(isDryRun(calls[0]?.requestContext)).toBe(true)
@@ -257,21 +256,16 @@ describe('running an eval case', () => {
 		const trace = await runEvalCase({
 			case: testCase,
 			modelId: 'test/model',
-			runTurn: () => ({ kind: 'refused', code: 'usage_limited' })
+			runTurn: () => ({
+				kind: 'refused',
+				code: 'usage_limited',
+				status: 429,
+				response: new Response(null, { status: 429 })
+			})
 		})
 
 		expect(trace.turns).toHaveLength(1)
 		expect(trace.turns[0]?.error).toBe('The turn was refused: usage_limited')
-	})
-
-	test('a streamed turn result is read like a stream', async () => {
-		const trace = await runEvalCase({
-			case: { ...testCase, turns: ['Show me my open deals'] },
-			modelId: 'test/model',
-			runTurn: () => ({ kind: 'stream', stream: stream(text('t', 'Two.')) })
-		})
-
-		expect(trace.turns[0]?.replyText).toBe('Two.')
 	})
 
 	test('a memory as cleanup has the thread deleted, and a failed delete does not fail the case', async () => {
@@ -295,11 +289,6 @@ describe('running an eval case', () => {
 		expect(deleted).toEqual([threadId])
 		expect(trace.turns[0]?.replyText).toBe('Two.')
 	})
-})
-
-test("runChatTurn's result is a turn result as it is", () => {
-	const asTurnResult = (result: ChatTurnResult): EvalTurnResult => result
-	expect(asTurnResult).toBeFunction()
 })
 
 test('toEvalUsage reports no tokens for a run that reported none', () => {
