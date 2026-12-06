@@ -2,6 +2,63 @@
 
 A release with a breaking or wiring change has upgrade notes in [UPGRADING.md](./UPGRADING.md), which ships beside this file: the removed exports with their replacements, the wiring as code, and a check for duplicate peers.
 
+## [0.14.0](https://github.com/HansKristoffer/better-mastra/compare/v0.13.0...v0.14.0) (2026-12-06)
+
+
+### ⚠ BREAKING CHANGES
+
+* move the cross-cutting tests home and finish the blocked removals
+* **analytics:** drop posthogGenerations and capture.batch
+* **resumable:** one eval-based thread lock, locator required with redis
+* **turn:** trim reply-suggestion plumbing, runChatTurn internals and /turn exports
+* **attachments:** drop the legacy reader, use hanzio helpers
+* **react,vue:** drop ToolParts, Vue useWordReveal and useScreenContext enabled
+* **client:** drop unused session options and dispatcher, list exports explicitly
+* **mcp-relay:** one remote-call helper, hanzio abort helpers
+* **turn:** drop plan and agent knobs no consumer sets
+* **models:** drop unreachable route options and leaked internals
+* **tools:** one JSON-schema path and no unused tool options
+* **evals:** drop --tag and --output, list the public exports explicitly
+* **react:** drop StreamingMarkdown's onLinkPress and markdownit props
+* **turn:** ratings only from the app's store, fewer thread-handler options
+* **dictation:** drop unused dictation exports and test-only options
+* **dictation:** one dictation controller under thin React and Vue bindings
+* **evals:** one reader for answers, trim runEvalCase options
+* **runtime:** drop the root storage shims and move storage helpers into pg
+* **embeddings:** drop clearCache, the JSON cache format and leaked helpers
+* **hono:** one ChatRouteOptions with a required bodySchema
+* **evals:** delete unused Mastra scorers, experiment task, replay, dry-run aliases and scoreLabels
+
+### Bug Fixes
+
+* **attachments:** keep the legacy reader ([688ccc1](https://github.com/HansKristoffer/better-mastra/commit/688ccc122188ebda03e25d584c24a5d868f96d35))
+* keep three edge behaviours the refactor changed ([a2bb8de](https://github.com/HansKristoffer/better-mastra/commit/a2bb8de5371be7ad9261a2cd854d69898dd61db0))
+
+
+### Code Refactoring
+
+* **analytics:** drop posthogGenerations and capture.batch ([4a8363c](https://github.com/HansKristoffer/better-mastra/commit/4a8363c49b8dd238f215fb3f6c92626e1a7b1878))
+* **attachments:** drop the legacy reader, use hanzio helpers ([f6230ec](https://github.com/HansKristoffer/better-mastra/commit/f6230ec5559ca2629502b0c8920d798f0857718b))
+* **client:** drop unused session options and dispatcher, list exports explicitly ([ccaaac9](https://github.com/HansKristoffer/better-mastra/commit/ccaaac9b9ed40a183bfdd8b8ec9dd3b958b3de29))
+* **dictation:** drop unused dictation exports and test-only options ([09298d5](https://github.com/HansKristoffer/better-mastra/commit/09298d5398f6bf4642ba8d438c724ba688de95e3))
+* **dictation:** one dictation controller under thin React and Vue bindings ([47cd1b9](https://github.com/HansKristoffer/better-mastra/commit/47cd1b93dc788bffa7a9dd56de60faf44ad23eed))
+* **embeddings:** drop clearCache, the JSON cache format and leaked helpers ([bc37619](https://github.com/HansKristoffer/better-mastra/commit/bc376196bfdc21a3ffda2871dc0aed0a09e003c3))
+* **evals:** delete unused Mastra scorers, experiment task, replay, dry-run aliases and scoreLabels ([e92ea2b](https://github.com/HansKristoffer/better-mastra/commit/e92ea2b2552656d8364835671ae83d33e9f576dd))
+* **evals:** drop --tag and --output, list the public exports explicitly ([2cf7786](https://github.com/HansKristoffer/better-mastra/commit/2cf7786cb0c3da87894c0b5a0c424f702b0f237b))
+* **evals:** one reader for answers, trim runEvalCase options ([6490991](https://github.com/HansKristoffer/better-mastra/commit/6490991e37248be5ade18805d24408ec5f552418))
+* **hono:** one ChatRouteOptions with a required bodySchema ([1b7dc51](https://github.com/HansKristoffer/better-mastra/commit/1b7dc51b97a522a3b8e04bc92807c76fd0dfaae1))
+* **mcp-relay:** one remote-call helper, hanzio abort helpers ([4efde1b](https://github.com/HansKristoffer/better-mastra/commit/4efde1bb94eb022b1e02550bc5564544bded784a))
+* **models:** drop unreachable route options and leaked internals ([3f2e5de](https://github.com/HansKristoffer/better-mastra/commit/3f2e5de1a98aa3c906bb09abd036b944d7af163d))
+* move the cross-cutting tests home and finish the blocked removals ([103a628](https://github.com/HansKristoffer/better-mastra/commit/103a6285566bcd7eee17dd350a6cac73362d7e72))
+* **react,vue:** drop ToolParts, Vue useWordReveal and useScreenContext enabled ([52eece9](https://github.com/HansKristoffer/better-mastra/commit/52eece9b0ead0974b4090bec7034d716204b69d6))
+* **react:** drop StreamingMarkdown's onLinkPress and markdownit props ([d71d3d7](https://github.com/HansKristoffer/better-mastra/commit/d71d3d7768249dcef0222e3bb37fc76c2c18d503))
+* **resumable:** one eval-based thread lock, locator required with redis ([be88a32](https://github.com/HansKristoffer/better-mastra/commit/be88a3235fa26a8a4537ff7bc1be5a652642a120))
+* **runtime:** drop the root storage shims and move storage helpers into pg ([22015c0](https://github.com/HansKristoffer/better-mastra/commit/22015c08bacd8c242014b1c0a5554e95f52da420))
+* **tools:** one JSON-schema path and no unused tool options ([c9e583e](https://github.com/HansKristoffer/better-mastra/commit/c9e583e11311c1b0d083fbad7bed42776d5c3bd1))
+* **turn:** drop plan and agent knobs no consumer sets ([d3c8d17](https://github.com/HansKristoffer/better-mastra/commit/d3c8d179f81d845c7795c362b2f54c2de040072a))
+* **turn:** ratings only from the app's store, fewer thread-handler options ([8c25121](https://github.com/HansKristoffer/better-mastra/commit/8c251211a349e43ff4924b5a1a1efd8d49e44882))
+* **turn:** trim reply-suggestion plumbing, runChatTurn internals and /turn exports ([d7fa574](https://github.com/HansKristoffer/better-mastra/commit/d7fa5748d5538c9d06976a27a46e2d6c976fcd3e))
+
 ## [0.13.0](https://github.com/HansKristoffer/better-mastra/compare/v0.12.0...v0.13.0) (2026-11-29)
 
 
