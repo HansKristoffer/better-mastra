@@ -143,7 +143,8 @@
 		"lint:write": "bun run typecheck && biome check --write && bun run fmt",
 		"attw": "attw --pack . --profile esm-only",
 		"publint": "publint",
-		"verify:package": "node scripts/verify-package.mjs"
+		"verify:package": "node scripts/verify-package.mjs",
+		"api": "bun scripts/api.ts"
 	},
 	"dependencies": {
 		"hanzio": "^5.0.0"
