@@ -6,9 +6,14 @@ import type {
 } from '@mastra/core/processors'
 import type { RequestContext } from '@mastra/core/request-context'
 import type { LanguageModel, UIMessage } from 'ai'
+import type { z } from 'zod'
 
-import type { ChatErrorCode } from '../protocol/index.js'
-import { chatErrorCodes } from '../protocol/index.js'
+import type {
+	ChatErrorCode,
+	ChatErrorRefusal,
+	chatResumeSchema,
+	chatTurnBodySchema
+} from '../protocol/index.js'
 
 /** The thread one turn runs on and the memory resource it belongs to. */
 export interface ThreadKey {
@@ -94,33 +99,22 @@ export interface ChatTurnPlan {
 	readonly outputProcessors?: readonly OutputProcessorOrWorkflow[]
 }
 
+/** What a suspended tool call resumes with (`chatResumeSchema`). */
+export type ChatResume = z.output<typeof chatResumeSchema>
+
 /** The minimum chat body: the AI SDK's messages, and a suspended run to resume. */
 export interface ChatTurnBody {
 	readonly messages: readonly UIMessage[]
 	/** Resumes a suspended tool call (a change plan the user ticked). */
 	readonly resume?: ChatResume | undefined
-	readonly trigger?: 'submit-message' | 'regenerate-message' | undefined
+	readonly trigger?: z.output<typeof chatTurnBodySchema>['trigger']
 }
-
-export interface ChatResume {
-	readonly runId: string
-	readonly toolCallId?: string | undefined
-	readonly data: Record<string, unknown>
-}
-
-export { type ChatErrorCode, chatErrorCodes }
 
 /**
  * A built-in code, or an app's own code with its status. `retryAfterSeconds`
  * goes out as `Retry-After` and in the body, so the client can say when.
  */
-export type ChatRefusal =
-	| ChatErrorCode
-	| {
-			readonly code: string
-			readonly status: number
-			readonly retryAfterSeconds?: number
-	  }
+export type ChatRefusal = ChatErrorCode | ChatErrorRefusal
 
 /** How many stable instruction blocks carry a cache marker: Anthropic's four breakpoints less the conversation's two. */
 export const MAX_CACHED_INSTRUCTION_BLOCKS = 2
@@ -136,7 +130,11 @@ export function stableInstructionBlocks(
 
 const plans = new WeakMap<object, ChatTurnPlan>()
 
-/** Keeps the plan beside the request context it was prepared for. */
+/**
+ * Keeps the plan beside the request context it was prepared for.
+ * `runChatTurn` does this with the plan `prepare` returns; call it only for a
+ * run outside `runChatTurn`.
+ */
 export function rememberTurnPlan(
 	requestContext: object,
 	plan: ChatTurnPlan

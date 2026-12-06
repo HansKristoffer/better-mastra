@@ -19,6 +19,19 @@ import type { UIMessage, UIMessageChunk } from 'ai'
 import { once } from 'hanzio'
 
 import {
+	ANSWER_COMPLETE_PART,
+	type ChatErrorCode,
+	toUserFacingMessage,
+	USER_MESSAGE_PART
+} from '../protocol/index.js'
+import type { TurnAbortReason } from '../resumable/index.js'
+import {
+	readStreamTextUsage,
+	type RunUsage,
+	type StreamTextUsage
+} from '../usage/stream.js'
+import { asAgentModel } from './agent.js'
+import {
 	classifyTurnChanges,
 	listPendingChanges,
 	moveOnFromWaitingChanges,
@@ -32,26 +45,19 @@ import {
 	type ToolSettledEvent,
 	type TurnSummary
 } from './observer.js'
-import {
-	ANSWER_COMPLETE_PART,
-	sendReplySuggestions
-} from './replySuggestions.js'
+import { sendReplySuggestions } from './replySuggestions.js'
 import {
 	TURN_ERROR_SENTENCE,
 	type TurnStreamEnding,
-	USER_MESSAGE_PART,
-	toUserFacingMessage,
 	toUserFacingStream
 } from './stream.js'
 import {
-	readStreamTextUsage,
-	type RunUsage,
-	type StreamTextUsage
-} from '../usage/stream.js'
-import { deriveThreadTitle, persistThreadMetadata } from './title.js'
+	deriveThreadTitle,
+	needsThreadMetadata,
+	persistThreadMetadata
+} from './title.js'
 import {
 	type AnyRequestContext,
-	type ChatErrorCode,
 	type ChatRefusal,
 	type ChatTurnBody,
 	type ChatTurnPlan,
@@ -172,20 +178,16 @@ export interface ChatTurnSinks<TScope> {
 	scoreTurn?(event: TurnFinishedEvent<TScope>): void
 }
 
-/** Every pre-stream stage of a turn, in order, for metrics and logs. */
-export const chatTurnStages = [
-	'scope',
-	'gate',
-	'thread_lock',
-	'usage_limit',
-	'preparation',
-	'thread',
-	'tool',
-	'model'
-] as const
-
-/** The part of a turn that failed, for the log. */
-export type ChatTurnStage = (typeof chatTurnStages)[number]
+/** A pre-stream stage of a turn, for metrics and logs: the part of a turn that failed. */
+export type ChatTurnStage =
+	| 'scope'
+	| 'gate'
+	| 'thread_lock'
+	| 'usage_limit'
+	| 'preparation'
+	| 'thread'
+	| 'tool'
+	| 'model'
 
 export interface ChatTurnLogger {
 	error(message: string, attributes: Record<string, unknown>): void
@@ -255,10 +257,7 @@ export interface ChatTurnDeps<TAuth, TBody extends ChatTurnBody, TScope> {
 	 */
 	readonly replySuggestions?: {
 		readonly agentId: string
-		readonly timeoutMs?: number
 		readonly requestContext?: (scope: TScope) => AnyRequestContext
-		/** Holds the answer's `finish` until the replies are in, for a client that stops reading at `finish`. Default false. */
-		readonly holdFinish?: boolean
 	}
 	/**
 	 * The built-in refusals the turn answers itself, in the app's codes: a
@@ -303,17 +302,6 @@ const consoleLogger: ChatTurnLogger = {
 
 function resolveMastra(mastra: Mastra | (() => Mastra)): Mastra {
 	return typeof mastra === 'function' ? mastra() : mastra
-}
-
-function throwIfAborted(signal: AbortSignal): void {
-	if (signal.aborted) {
-		throw signal.reason instanceof Error
-			? signal.reason
-			: new DOMException(
-					'The chat turn was aborted before starting.',
-					'AbortError'
-				)
-	}
 }
 
 /** Everything after authentication for one chat request: the stream, or a refusal. */
@@ -376,20 +364,18 @@ async function admitAndRun<TAuth, TBody extends ChatTurnBody, TScope>(
 ): Promise<ChatTurnResult> {
 	const now = deps.now ?? Date.now
 	const startedAt = now()
-	const { atStage, stageMs } = stageClock(now)
+	const elapsedMs = () => now() - startedAt
+	const { atStage, stageMs } = stageClock(now, request.signal)
 	const messages = readMessages(request.body, deps.maxMessageLength ?? 32_000)
 
 	if (messages === 'system') return refusedWith(deps, 'invalid_request')
 	if (messages === 'too_long') return refusedWith(deps, 'message_too_long')
-
-	throwIfAborted(request.signal)
 
 	const scope = await atStage('scope', () => deps.resolveScope(request))
 
 	if (scope === undefined) return refusedWith(deps, 'forbidden')
 
 	onScope(scope)
-	throwIfAborted(request.signal)
 
 	const threadKey = deps.deriveThreadKey(scope, request.body)
 
@@ -408,7 +394,6 @@ async function admitAndRun<TAuth, TBody extends ChatTurnBody, TScope>(
 	if (gateRefusal) return refused(gateRefusal)
 
 	const thread = await threadPromise
-	throwIfAborted(request.signal)
 
 	// A thread that exists must belong to the turn's resource; one that does not yet is the caller's to create.
 	if (thread && thread.resourceId !== threadKey.resourceId) {
@@ -423,9 +408,374 @@ async function admitAndRun<TAuth, TBody extends ChatTurnBody, TScope>(
 
 	const release = releaseOnce(lock, logger)
 
-	try {
-		throwIfAborted(request.signal)
+	/** Preparation, the waiting changes, then Mastra's stream. A failure here releases the lock. */
+	const startTurn = async (): Promise<ChatTurnResult> => {
+		const waiting = readWaitingChanges()
+		const prepared = await atStage('preparation', () =>
+			deps.prepare({
+				scope,
+				body: request.body,
+				messages,
+				threadKey,
+				thread,
+				signal: request.signal
+			})
+		)
+		const { requestContext, plan } = prepared
+		const labels = prepared.labels ?? {}
 
+		// The reserved keys force every memory operation in the run onto this thread.
+		requestContext.setRaw(MASTRA_THREAD_ID_KEY, threadKey.threadId)
+		requestContext.setRaw(MASTRA_RESOURCE_ID_KEY, threadKey.resourceId)
+		rememberTurnPlan(requestContext, plan)
+
+		const memory = {
+			thread: threadKey.threadId,
+			resource: threadKey.resourceId
+		}
+		const { changes, pending } = await classifyChanges(
+			waiting,
+			requestContext,
+			memory
+		)
+
+		if (changes.kind === 'expired') {
+			await release()
+			return refusedWith(deps, 'change_expired')
+		}
+
+		if (request.body.trigger === 'regenerate-message') {
+			await atStage('thread', () =>
+				forgetAnswerAfter(deps.memory, threadKey, messages.at(-1))
+			)
+		}
+
+		const modelId = plan.modelId ?? asAgentModel(plan.model).modelId
+		const resume = changes.kind === 'resume' ? changes.resume : undefined
+		const report = reporterOf(logger)
+		const observer = createTurnObserver({
+			elapsedMs,
+			onFirstText: (ms) =>
+				report('onFirstText', () => deps.onFirstText?.(ms, scope, labels)),
+			onToolSettled: (event) =>
+				report('sinks.toolSettled', () =>
+					deps.sinks?.toolSettled?.({
+						...event,
+						scope,
+						tier: plan.toolTiers?.[event.toolName],
+						labels
+					})
+				)
+		})
+
+		// What `onError` saw, oldest first, until the chunk it made passes: a
+		// tool's error is the model's to read and `sinks.toolSettled` reports it;
+		// only an `error` chunk is the turn failing.
+		const reportedErrors: unknown[] = []
+		let usage: TurnFinishedEvent<TScope>['usage']
+		const observeErrors = (chunk: UIMessageChunk) => {
+			if (chunk.type === 'tool-output-error') {
+				reportedErrors.shift()
+				return
+			}
+			if (chunk.type !== 'error' || reportedErrors.length === 0) return
+
+			const error = reportedErrors.shift()
+			observer.failed(error)
+			logger.error('[better-mastra] the turn reported an error', {
+				stage: 'model' satisfies ChatTurnStage,
+				error
+			})
+		}
+
+		const mastra = resolveMastra(deps.mastra)
+		const streamStart = atStage('model', () =>
+			handleChatStream({
+				mastra,
+				agentId: deps.agentId,
+				version: 'v7',
+				sendReasoning: deps.sendReasoning ?? false,
+				params: {
+					// Built field by field: Mastra hands every params field it does not
+					// know to the agent ahead of its defaults, so nothing else of the body
+					// may reach it.
+					messages: (pending
+						? withoutStaleAnswers(prepared.messages ?? messages, pending)
+						: [...(prepared.messages ?? messages)]) as never[],
+					memory,
+					requestContext,
+					abortSignal: request.signal,
+					...(request.body.trigger && { trigger: request.body.trigger }),
+					...(resume && { runId: resume.runId, resumeData: resume.data }),
+					...(prepared.tracingOptions && {
+						tracingOptions: prepared.tracingOptions as never
+					}),
+					onFinish: (event: {
+						totalUsage: RunUsage | undefined
+						steps: readonly unknown[]
+					}) => {
+						const reported = {
+							totalUsage: event.totalUsage,
+							steps: event.steps,
+							tokens: readStreamTextUsage(event.totalUsage)
+						}
+
+						usage = reported
+						report('sinks.usage', () =>
+							deps.sinks?.usage?.({
+								scope,
+								threadKey,
+								labels,
+								modelId,
+								totalUsage: event.totalUsage,
+								steps: event.steps
+							})
+						)
+					}
+				},
+				// Called for a tool's error too, right before its `tool-output-error`
+				// chunk: `observeErrors` decides which it was once the chunk passes.
+				onError: (error) => {
+					reportedErrors.push(error)
+
+					return deps.errorSentence ?? TURN_ERROR_SENTENCE
+				}
+			})
+		)
+		const started = await streamStart.then(
+			(stream) => stream as unknown as ReadableStream<UIMessageChunk>,
+			(error: unknown) => {
+				// A resume loads the run before the stream starts: a snapshot that is
+				// gone, or a tool that no longer resumes it, fails here.
+				if (resume === undefined) throw error
+
+				logger.error('[better-mastra] a suspended tool call could not resume', {
+					error: error instanceof ChatTurnStageError ? error.failure : error
+				})
+				return undefined
+			}
+		)
+		const streamStartedMs = elapsedMs()
+
+		if (!started) {
+			await release()
+			return refusedWith(deps, 'change_expired')
+		}
+
+		const newMessage =
+			messages.at(-1)?.role === 'user' ? messages.at(-1) : undefined
+		const newMessageText = newMessage ? textOf(newMessage) : ''
+		const deriveTitle = deps.deriveTitle ?? deriveThreadTitle
+
+		const suggestions = deps.replySuggestions
+		// The replies start alongside the rest of `close` (the metadata write, the
+		// lock's release); what they send waits in `buffered` until the epilogue,
+		// which runs after the release, marks the answer complete.
+		let replies:
+			| {
+					readonly buffered: UIMessageChunk[]
+					send: ((chunk: UIMessageChunk) => void) | undefined
+					done: Promise<void>
+			  }
+			| undefined
+
+		const close = async (ending: TurnStreamEnding) => {
+			const finished: TurnFinishedEvent<TScope> = {
+				...observer.summary({ ending, ...stopOf(request.signal) }),
+				scope,
+				threadKey,
+				labels,
+				modelId,
+				durationMs: elapsedMs(),
+				stageMs: { ...stageMs },
+				streamStartedMs,
+				ending,
+				newMessageText,
+				answerText: observer.writtenText(),
+				usage
+			}
+
+			if (
+				suggestions &&
+				ending === 'finished' &&
+				finished.outcome === 'answered'
+			) {
+				const answer = observer.answerToFollow()
+				const question = newMessageText.trim()
+				if (answer && question.length > 0) {
+					const offered: NonNullable<typeof replies> = {
+						buffered: [],
+						send: undefined,
+						done: Promise.resolve()
+					}
+					offered.done = sendReplySuggestions({
+						mastra,
+						agentId: suggestions.agentId,
+						question,
+						answer,
+						signal: request.signal,
+						send: (chunk) =>
+							offered.send ? offered.send(chunk) : offered.buffered.push(chunk),
+						...(suggestions.requestContext && {
+							requestContext: suggestions.requestContext(scope)
+						}),
+						onError: (error) =>
+							logger.error('[better-mastra] the reply suggestions failed', {
+								error
+							})
+					})
+					replies = offered
+				}
+			}
+
+			const title =
+				deriveTitle === false
+					? null
+					: (report('deriveTitle', () => deriveTitle(messages)) ?? null)
+
+			try {
+				report('sinks.turnFinished', () => deps.sinks?.turnFinished?.(finished))
+
+				// Nothing to write means no read either: a thread that has its title
+				// and already holds the turn's values, or a turn that gives neither.
+				// Held under the thread lock so a fast follow-up turn never reads stale
+				// metadata or races on the read-modify-write.
+				if (needsThreadMetadata(thread, title, prepared.threadMetadata)) {
+					// Awaited: the client refreshes its thread list when the stream closes.
+					await persistThreadMetadata({
+						memory: deps.memory,
+						key: threadKey,
+						title,
+						...(prepared.threadMetadata && {
+							metadata: prepared.threadMetadata
+						})
+					}).catch((error: unknown) =>
+						logger.error(
+							'[better-mastra] the thread metadata was not written',
+							{
+								error
+							}
+						)
+					)
+				}
+			} finally {
+				await release()
+			}
+
+			if (finished.outcome === 'answered') {
+				report('sinks.scoreTurn', () => deps.sinks?.scoreTurn?.(finished))
+			}
+		}
+
+		// Replies follow an answer that ended normally and leaves nothing to answer on a card.
+		const epilogue =
+			suggestions &&
+			(async (send: (chunk: UIMessageChunk) => void) => {
+				if (!replies) return
+
+				send({ type: ANSWER_COMPLETE_PART, data: {}, transient: true })
+				for (const chunk of replies.buffered.splice(0)) send(chunk)
+				replies.send = send
+				await replies.done
+			})
+
+		return {
+			kind: 'stream',
+			threadKey,
+			stream: toUserFacingStream(started, {
+				observe: (chunk) => {
+					observeErrors(chunk)
+					observer.observe(chunk)
+				},
+				...(newMessage && {
+					afterStart: {
+						type: USER_MESSAGE_PART,
+						data: { message: newMessage },
+						transient: true
+					} as UIMessageChunk
+				}),
+				close,
+				...(epilogue && { epilogue }),
+				...(deps.errorSentence && { errorSentence: deps.errorSentence }),
+				onInternalError: (error) =>
+					logger.error('[better-mastra] the turn stream failed', { error })
+			})
+		}
+	}
+
+	/**
+	 * The changes waiting in the thread, read while the turn is prepared; both
+	 * only read. A thread never written has none, so its first turn reads
+	 * nothing. Undefined when the app keeps no waiting changes.
+	 */
+	const readWaitingChanges = ():
+		Promise<readonly PendingChange[]> | undefined => {
+		if (deps.pendingChanges === false) return undefined
+
+		if (thread === null) return Promise.resolve([])
+
+		const read = atStage('thread', () =>
+			listPendingChanges(
+				resolveMastra(deps.mastra).getAgentById(deps.agentId),
+				threadKey
+			)
+		)
+		// A failed preparation leaves it unawaited; awaiting it later still throws.
+		read.catch(() => {})
+
+		return read
+	}
+
+	const classifyChanges = async (
+		waiting: Promise<readonly PendingChange[]> | undefined,
+		requestContext: RequestContext,
+		memory: { readonly thread: string; readonly resource: string }
+	): Promise<{
+		readonly changes: TurnChanges
+		/** The changes waiting in the thread; undefined when the app keeps none. */
+		readonly pending: readonly PendingChange[] | undefined
+	}> => {
+		const { body, signal } = request
+
+		if (waiting === undefined) {
+			return {
+				changes: body.resume
+					? { kind: 'resume', resume: body.resume }
+					: { kind: 'continuation' },
+				pending: undefined
+			}
+		}
+
+		const pending = await waiting
+		const changes = classifyTurnChanges(
+			{ messages, resume: body.resume },
+			pending
+		)
+
+		if (changes.kind === 'newMessage' && changes.waiting.length > 0) {
+			const { movedOnData } = deps.pendingChanges || {}
+
+			await atStage('tool', () =>
+				moveOnFromWaitingChanges(changes.waiting, {
+					agent: resolveMastra(deps.mastra).getAgentById(deps.agentId),
+					memory,
+					requestContext,
+					signal,
+					...(movedOnData && { movedOnData }),
+					onError: (error, change) =>
+						logger.error('[better-mastra] a waiting change was not declined', {
+							runId: change.runId,
+							kind: change.kind,
+							error
+						})
+				})
+			)
+		}
+
+		return { changes, pending }
+	}
+
+	try {
 		const usageRefusal = await atStage('usage_limit', async () =>
 			deps.admit?.(scope)
 		)
@@ -435,369 +785,11 @@ async function admitAndRun<TAuth, TBody extends ChatTurnBody, TScope>(
 			return refused(usageRefusal)
 		}
 
-		throwIfAborted(request.signal)
-
-		return await startTurn(
-			{
-				request,
-				scope,
-				threadKey,
-				thread,
-				messages,
-				startedAt,
-				release,
-				atStage,
-				stageMs
-			},
-			deps,
-			logger
-		)
+		return await startTurn()
 	} catch (error) {
 		await release()
 		throw error
 	}
-}
-
-interface AdmittedTurn<TAuth, TBody extends ChatTurnBody, TScope> {
-	readonly request: ChatTurnRequest<TAuth, TBody>
-	readonly scope: TScope
-	readonly threadKey: ThreadKey
-	readonly thread: StorageThreadType | null
-	readonly messages: UIMessage[]
-	readonly startedAt: number
-	readonly release: () => Promise<void>
-	readonly atStage: StageClock['atStage']
-	readonly stageMs: StageClock['stageMs']
-}
-
-/** Preparation, the waiting changes, then Mastra's stream. A failure here releases the lock. */
-async function startTurn<TAuth, TBody extends ChatTurnBody, TScope>(
-	turn: AdmittedTurn<TAuth, TBody, TScope>,
-	deps: ChatTurnDeps<TAuth, TBody, TScope>,
-	logger: ChatTurnLogger
-): Promise<ChatTurnResult> {
-	const { request, scope, threadKey, atStage } = turn
-	const waiting = readWaitingChanges(turn, deps)
-	const prepared = await atStage('preparation', () =>
-		deps.prepare({
-			scope,
-			body: request.body,
-			messages: turn.messages,
-			threadKey,
-			thread: turn.thread,
-			signal: request.signal
-		})
-	)
-	const { requestContext, plan } = prepared
-	throwIfAborted(request.signal)
-	const labels = prepared.labels ?? {}
-
-	// The reserved keys force every memory operation in the run onto this thread.
-	requestContext.setRaw(MASTRA_THREAD_ID_KEY, threadKey.threadId)
-	requestContext.setRaw(MASTRA_RESOURCE_ID_KEY, threadKey.resourceId)
-	rememberTurnPlan(requestContext, plan)
-
-	const memory = { thread: threadKey.threadId, resource: threadKey.resourceId }
-	const { changes, pending } = await classifyChanges(
-		turn,
-		waiting,
-		requestContext,
-		memory,
-		deps,
-		logger
-	)
-
-	if (changes.kind === 'expired') {
-		await turn.release()
-		return refusedWith(deps, 'change_expired')
-	}
-
-	if (request.body.trigger === 'regenerate-message') {
-		await atStage('thread', () =>
-			forgetAnswerAfter(deps.memory, threadKey, turn.messages.at(-1))
-		)
-	}
-
-	const modelId =
-		plan.modelId ??
-		(typeof plan.model === 'string' ? plan.model : plan.model.modelId)
-	const resume = changes.kind === 'resume' ? changes.resume : undefined
-	const elapsedMs = () => (deps.now ?? Date.now)() - turn.startedAt
-	const report = reporterOf(logger)
-	const observer = createTurnObserver({
-		elapsedMs,
-		onFirstText: (ms) =>
-			report('onFirstText', () => deps.onFirstText?.(ms, scope, labels)),
-		onToolSettled: (event) =>
-			report('sinks.toolSettled', () =>
-				deps.sinks?.toolSettled?.({
-					...event,
-					scope,
-					tier: plan.toolTiers?.[event.toolName],
-					labels
-				})
-			)
-	})
-
-	// What `onError` saw, oldest first, until the chunk it made passes: a
-	// tool's error is the model's to read and `sinks.toolSettled` reports it;
-	// only an `error` chunk is the turn failing.
-	const reportedErrors: unknown[] = []
-	let usage: TurnFinishedEvent<TScope>['usage']
-	const observeErrors = (chunk: UIMessageChunk) => {
-		if (chunk.type === 'tool-output-error') {
-			reportedErrors.shift()
-			return
-		}
-		if (chunk.type !== 'error' || reportedErrors.length === 0) return
-
-		const error = reportedErrors.shift()
-		observer.failed(error)
-		logger.error('[better-mastra] the turn reported an error', {
-			stage: 'model' satisfies ChatTurnStage,
-			error
-		})
-	}
-
-	const mastra = resolveMastra(deps.mastra)
-	const streamStart = atStage('model', () =>
-		handleChatStream({
-			mastra,
-			agentId: deps.agentId,
-			version: 'v7',
-			sendReasoning: deps.sendReasoning ?? false,
-			params: {
-				// Built field by field: Mastra hands every params field it does not
-				// know to the agent ahead of its defaults, so nothing else of the body
-				// may reach it.
-				messages: (pending
-					? withoutStaleAnswers(prepared.messages ?? turn.messages, pending)
-					: [...(prepared.messages ?? turn.messages)]) as never[],
-				memory,
-				requestContext,
-				abortSignal: request.signal,
-				...(request.body.trigger && { trigger: request.body.trigger }),
-				...(resume && { runId: resume.runId, resumeData: resume.data }),
-				...(prepared.tracingOptions && {
-					tracingOptions: prepared.tracingOptions as never
-				}),
-				onFinish: (event: {
-					totalUsage: RunUsage | undefined
-					steps: readonly unknown[]
-				}) => {
-					const reported = {
-						totalUsage: event.totalUsage,
-						steps: event.steps,
-						tokens: readStreamTextUsage(event.totalUsage)
-					}
-
-					usage = reported
-					report('sinks.usage', () =>
-						deps.sinks?.usage?.({
-							scope,
-							threadKey,
-							labels,
-							modelId,
-							totalUsage: event.totalUsage,
-							steps: event.steps
-						})
-					)
-				}
-			},
-			// Called for a tool's error too, right before its `tool-output-error`
-			// chunk: `observeErrors` decides which it was once the chunk passes.
-			onError: (error) => {
-				reportedErrors.push(error)
-
-				return deps.errorSentence ?? TURN_ERROR_SENTENCE
-			}
-		})
-	)
-	const started = await streamStart.then(
-		(stream) => stream as unknown as ReadableStream<UIMessageChunk>,
-		(error: unknown) => {
-			// A resume loads the run before the stream starts: a snapshot that is
-			// gone, or a tool that no longer resumes it, fails here.
-			if (resume === undefined) throw error
-
-			logger.error('[better-mastra] a suspended tool call could not resume', {
-				error: error instanceof ChatTurnStageError ? error.failure : error
-			})
-			return undefined
-		}
-	)
-	const streamStartedMs = elapsedMs()
-
-	if (!started) {
-		await turn.release()
-		return refusedWith(deps, 'change_expired')
-	}
-
-	const newMessage =
-		turn.messages.at(-1)?.role === 'user' ? turn.messages.at(-1) : undefined
-	const newMessageText = newMessage ? textOf(newMessage) : ''
-	const deriveTitle = deps.deriveTitle ?? deriveThreadTitle
-
-	const suggestions = deps.replySuggestions
-	// Start reply suggestions in parallel with `close()` (metadata write + lock
-	// release) while buffering early suggestion chunks until `ANSWER_COMPLETE_PART`
-	// is emitted after the thread lock is released.
-	let pendingSuggestions:
-		| {
-				readonly promise: Promise<void>
-				readonly buffered: UIMessageChunk[]
-				liveSend: ((chunk: UIMessageChunk) => void) | undefined
-		  }
-		| undefined
-
-	const close = async (ending: TurnStreamEnding) => {
-		const finished: TurnFinishedEvent<TScope> = {
-			...observer.summary({ ending, ...stopOf(request.signal) }),
-			scope,
-			threadKey,
-			labels,
-			modelId,
-			durationMs: elapsedMs(),
-			stageMs: { ...turn.stageMs },
-			streamStartedMs,
-			ending,
-			newMessageText,
-			answerText: observer.writtenText(),
-			usage
-		}
-
-		if (
-			suggestions &&
-			ending === 'finished' &&
-			finished.outcome === 'answered'
-		) {
-			const answer = observer.answerToFollow()
-			const question = newMessageText.trim()
-			if (answer && question.length > 0) {
-				const state: NonNullable<typeof pendingSuggestions> = {
-					buffered: [],
-					liveSend: undefined,
-					promise: Promise.resolve()
-				}
-				pendingSuggestions = {
-					...state,
-					promise: sendReplySuggestions({
-						mastra,
-						agentId: suggestions.agentId,
-						question,
-						answer,
-						signal: request.signal,
-						send: (chunk) => {
-							if (pendingSuggestions?.liveSend) {
-								pendingSuggestions.liveSend(chunk)
-							} else {
-								pendingSuggestions?.buffered.push(chunk)
-							}
-						},
-						...(suggestions.timeoutMs && { timeoutMs: suggestions.timeoutMs }),
-						...(suggestions.requestContext && {
-							requestContext: suggestions.requestContext(scope)
-						}),
-						onError: (error) =>
-							logger.error('[better-mastra] the reply suggestions failed', {
-								error
-							})
-					})
-				}
-			}
-		}
-
-		const title =
-			deriveTitle === false
-				? null
-				: (report('deriveTitle', () => deriveTitle(turn.messages)) ?? null)
-
-		try {
-			report('sinks.turnFinished', () => deps.sinks?.turnFinished?.(finished))
-
-			// Nothing to write means no read either: a thread that has its title
-			// and already holds the turn's values, or a turn that gives neither.
-			// Held under the thread lock so a fast follow-up turn never reads stale
-			// metadata or races on the read-modify-write.
-			if (needsThreadMetadata(turn.thread, title, prepared.threadMetadata)) {
-				// Awaited: the client refreshes its thread list when the stream closes.
-				await persistThreadMetadata({
-					memory: deps.memory,
-					key: threadKey,
-					title,
-					...(prepared.threadMetadata && { metadata: prepared.threadMetadata })
-				}).catch((error: unknown) =>
-					logger.error('[better-mastra] the thread metadata was not written', {
-						error
-					})
-				)
-			}
-		} finally {
-			await turn.release()
-		}
-
-		if (finished.outcome === 'answered') {
-			report('sinks.scoreTurn', () => deps.sinks?.scoreTurn?.(finished))
-		}
-	}
-
-	// Replies follow an answer that ended normally and leaves nothing to answer on a card.
-	const epilogue =
-		suggestions &&
-		(async (send: (chunk: UIMessageChunk) => void) => {
-			if (!pendingSuggestions) return
-
-			send({ type: ANSWER_COMPLETE_PART, data: {}, transient: true })
-			for (const chunk of pendingSuggestions.buffered.splice(0)) {
-				send(chunk)
-			}
-			pendingSuggestions.liveSend = send
-			await pendingSuggestions.promise
-		})
-
-	return {
-		kind: 'stream',
-		threadKey,
-		stream: toUserFacingStream(started, {
-			observe: (chunk) => {
-				observeErrors(chunk)
-				observer.observe(chunk)
-			},
-			...(newMessage && {
-				afterStart: {
-					type: USER_MESSAGE_PART,
-					data: { message: newMessage },
-					transient: true
-				} as UIMessageChunk
-			}),
-			close,
-			...(epilogue && { epilogue }),
-			...(suggestions?.holdFinish && { holdFinish: true }),
-			...(deps.errorSentence && { errorSentence: deps.errorSentence }),
-			onInternalError: (error) =>
-				logger.error('[better-mastra] the turn stream failed', { error })
-		})
-	}
-}
-
-/**
- * Whether the turn has a title or a metadata value the thread, as read when
- * the turn started, does not hold yet. A thread that did not exist then needs
- * whatever the turn gives.
- */
-function needsThreadMetadata(
-	thread: StorageThreadType | null,
-	title: string | null,
-	metadata: Readonly<Record<string, unknown>> | undefined
-): boolean {
-	const needsTitle = Boolean(title) && !thread?.title?.trim()
-
-	return (
-		needsTitle ||
-		Object.entries(metadata ?? {}).some(
-			([key, value]) => thread?.metadata?.[key] !== value
-		)
-	)
 }
 
 /**
@@ -831,83 +823,6 @@ async function forgetAnswerAfter(
 }
 
 /**
- * The changes waiting in the thread, read while the turn is prepared; both
- * only read. A thread never written has none, so its first turn reads
- * nothing. Undefined when the app keeps no waiting changes.
- */
-function readWaitingChanges<TAuth, TBody extends ChatTurnBody, TScope>(
-	turn: AdmittedTurn<TAuth, TBody, TScope>,
-	deps: ChatTurnDeps<TAuth, TBody, TScope>
-): Promise<readonly PendingChange[]> | undefined {
-	if (deps.pendingChanges === false) return undefined
-
-	if (turn.thread === null) return Promise.resolve([])
-
-	const read = turn.atStage('thread', () =>
-		listPendingChanges(
-			resolveMastra(deps.mastra).getAgentById(deps.agentId),
-			turn.threadKey
-		)
-	)
-	// A failed preparation leaves it unawaited; awaiting it later still throws.
-	read.catch(() => {})
-
-	return read
-}
-
-async function classifyChanges<TAuth, TBody extends ChatTurnBody, TScope>(
-	turn: AdmittedTurn<TAuth, TBody, TScope>,
-	waiting: Promise<readonly PendingChange[]> | undefined,
-	requestContext: RequestContext,
-	memory: { readonly thread: string; readonly resource: string },
-	deps: ChatTurnDeps<TAuth, TBody, TScope>,
-	logger: ChatTurnLogger
-): Promise<{
-	readonly changes: TurnChanges
-	/** The changes waiting in the thread; undefined when the app keeps none. */
-	readonly pending: readonly PendingChange[] | undefined
-}> {
-	const { body, signal } = turn.request
-
-	if (waiting === undefined) {
-		return {
-			changes: body.resume
-				? { kind: 'resume', resume: body.resume }
-				: { kind: 'continuation' },
-			pending: undefined
-		}
-	}
-
-	const pending = await waiting
-	const changes = classifyTurnChanges(
-		{ messages: turn.messages, resume: body.resume },
-		pending
-	)
-
-	if (changes.kind === 'newMessage' && changes.waiting.length > 0) {
-		const { movedOnData } = deps.pendingChanges || {}
-
-		await turn.atStage('tool', () =>
-			moveOnFromWaitingChanges(changes.waiting, {
-				agent: resolveMastra(deps.mastra).getAgentById(deps.agentId),
-				memory,
-				requestContext,
-				signal,
-				...(movedOnData && { movedOnData }),
-				onError: (error, change) =>
-					logger.error('[better-mastra] a waiting change was not declined', {
-						runId: change.runId,
-						kind: change.kind,
-						error
-					})
-			})
-		)
-	}
-
-	return { changes, pending }
-}
-
-/**
  * The messages the turn hands to Mastra, or why the body is refused: a system
  * message, which a client must never send, or a user message over the
  * maximum length. Observational memory's parts a client sent back are
@@ -935,30 +850,46 @@ function textOf(message: UIMessage | undefined): string {
 		.join('')
 }
 
+const SERVER_ABORTS: readonly unknown[] = [
+	'superseded',
+	'shutdown'
+] satisfies TurnAbortReason[]
+
 /** Who ended an aborted run: the server (`TurnAbortReason` `superseded` or `shutdown`) or the user, whose Stop or disconnect any other abort is. */
 function stopOf(signal: AbortSignal): {
 	readonly userStopped: boolean
 	readonly interrupted: boolean
 } {
-	const interrupted =
-		signal.aborted &&
-		(signal.reason === 'superseded' || signal.reason === 'shutdown')
+	const interrupted = signal.aborted && SERVER_ABORTS.includes(signal.reason)
 
 	return { userStopped: signal.aborted && !interrupted, interrupted }
 }
 
 interface StageClock {
-	/** Runs one stage's work: a failure is thrown with its stage, and the time it took is added to the stage's total. */
+	/**
+	 * Runs one stage's work, unless the turn was aborted before it: a failure
+	 * is thrown with its stage, and the time it took is added to the stage's
+	 * total.
+	 */
 	atStage<T>(stage: ChatTurnStage, work: () => Promise<T>): Promise<T>
 	readonly stageMs: Partial<Record<ChatTurnStage, number>>
 }
 
-function stageClock(now: () => number): StageClock {
+function stageClock(now: () => number, signal: AbortSignal): StageClock {
 	const stageMs: Partial<Record<ChatTurnStage, number>> = {}
 
 	return {
 		stageMs,
 		async atStage(stage, work) {
+			if (signal.aborted) {
+				throw signal.reason instanceof Error
+					? signal.reason
+					: new DOMException(
+							'The chat turn was aborted before starting.',
+							'AbortError'
+						)
+			}
+
 			const startedAt = now()
 
 			try {

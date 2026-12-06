@@ -1,7 +1,12 @@
 import { describe, expect, test } from 'bun:test'
 import type { UIMessage } from 'ai'
 
-import { defineChatErrors } from '../protocol/index.js'
+import {
+	ANSWER_COMPLETE_PART,
+	defineChatErrors,
+	REPLY_SUGGESTIONS_PART,
+	USER_MESSAGE_PART
+} from '../protocol/index.js'
 import { createResumableStreams } from '../resumable/index.js'
 import { asStepModel } from './agent.js'
 import {
@@ -9,11 +14,7 @@ import {
 	type PendingChange,
 	withoutStaleAnswers
 } from './changes.js'
-import {
-	ANSWER_COMPLETE_PART,
-	REPLY_SUGGESTIONS_PART
-} from './replySuggestions.js'
-import { TURN_ERROR_SENTENCE, USER_MESSAGE_PART } from './stream.js'
+import { TURN_ERROR_SENTENCE } from './stream.js'
 import {
 	ASK_TOOL,
 	createHarness,
@@ -451,25 +452,6 @@ describe('runChatTurn', () => {
 			transient: true
 		})
 		expect(chunks.at(-1)?.type).toBe(REPLY_SUGGESTIONS_PART)
-	})
-
-	test('should hold the finish until the reply suggestions are in when asked to', async () => {
-		const harness = createHarness({
-			suggestions: [textReply('{"suggestions":["Og i september?"]}')],
-			overrides: {
-				replySuggestions: { agentId: 'chat-suggestions', holdFinish: true }
-			}
-		})
-
-		const { chunks } = await readTurn(
-			await harness.run({ messages: [userMessage('Mad?')] })
-		)
-
-		const types = chunks.map((chunk) => chunk.type)
-		expect(types.indexOf(ANSWER_COMPLETE_PART)).toBeLessThan(
-			types.indexOf(REPLY_SUGGESTIONS_PART)
-		)
-		expect(chunks.at(-1)?.type).toBe('finish')
 	})
 
 	test("should answer its own refusals under the app's codes", async () => {

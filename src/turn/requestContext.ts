@@ -5,14 +5,8 @@
  * nothing, so its value never reaches a run snapshot, a span or a score row.
  */
 
-import {
-	MASTRA_RESOURCE_ID_KEY,
-	MASTRA_THREAD_ID_KEY,
-	RequestContext
-} from '@mastra/core/request-context'
+import { RequestContext } from '@mastra/core/request-context'
 import type { z } from 'zod'
-
-import type { ThreadKey } from './types.js'
 
 /** A slot for one non-serializable value in a request context. */
 export interface RequestContextHolder<T> {
@@ -25,10 +19,10 @@ export interface RequestContextHolder<T> {
 export interface DefinedRequestContext<TSchema extends z.ZodType> {
 	readonly schema: TSchema
 	/**
-	 * A request context with the parsed values and, with a thread key, Mastra's
-	 * reserved keys, which force every memory operation in the run onto that thread.
+	 * A request context with the parsed values; `runChatTurn` adds Mastra's
+	 * reserved thread and resource keys.
 	 */
-	create(values: z.input<TSchema>, threadKey?: ThreadKey): RequestContext
+	create(values: z.input<TSchema>): RequestContext
 	/** The parsed values of a run's request context. */
 	read(requestContext: RequestContext): z.output<TSchema>
 }
@@ -39,16 +33,10 @@ export function defineRequestContext<TSchema extends z.ZodType>(
 ): DefinedRequestContext<TSchema> {
 	return {
 		schema,
-		create(values, threadKey) {
+		create(values) {
 			const parsed = schema.parse(values) as Record<string, unknown>
-			const requestContext = new RequestContext<unknown>(Object.entries(parsed))
 
-			if (threadKey) {
-				requestContext.setRaw(MASTRA_THREAD_ID_KEY, threadKey.threadId)
-				requestContext.setRaw(MASTRA_RESOURCE_ID_KEY, threadKey.resourceId)
-			}
-
-			return requestContext
+			return new RequestContext<unknown>(Object.entries(parsed))
 		},
 		read: (requestContext) => schema.parse(requestContext.all)
 	}

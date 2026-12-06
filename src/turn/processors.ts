@@ -21,8 +21,6 @@ import { must } from 'hanzio'
 import { TOOL_CALL_BUDGET_STOP_REASON } from '../protocol/index.js'
 import { findTurnPlan } from './types.js'
 
-export { TOOL_CALL_BUDGET_STOP_REASON }
-
 /** Sent on the last step, because a tool call on the last step ends the turn with an empty reply. */
 export const LAST_STEP_SIGNAL =
 	'This is your last step in this turn. Answer the user now with what you have found, and do not call a tool.'
