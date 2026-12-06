@@ -7,7 +7,7 @@ import {
 	RELEASE_SCRIPT,
 	RENEW_SCRIPT
 } from './lock'
-import type { ResumableRedis } from './redis'
+import { type ResumableRedis, upstashRedis } from './redis'
 
 const tick = (ms = 0) => new Promise((resolve) => setTimeout(resolve, ms))
 const quiet = { warn() {} }
@@ -61,6 +61,22 @@ function fakeRedis() {
 }
 
 describe('createThreadLock', () => {
+	test('should fall back to the process lock when an Upstash client cannot be built', async () => {
+		// Given a lazy client whose credentials are missing
+		const lock = createThreadLock({
+			redis: upstashRedis(() => {
+				throw new Error('no credentials')
+			}),
+			logger: quiet
+		})
+
+		// Then the turn still runs, one at a time in this process
+		const release = await lock({ threadId: 't' })
+		expect(release).not.toBeNull()
+		expect(await lock({ threadId: 't' })).toBeNull()
+		await release?.()
+	})
+
 	test('should hold a thread for one turn at a time on every replica, and free it on release', async () => {
 		// Given two replicas on one Redis
 		const { redis } = fakeRedis()

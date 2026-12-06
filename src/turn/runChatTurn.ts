@@ -394,6 +394,7 @@ async function admitAndRun<TAuth, TBody extends ChatTurnBody, TScope>(
 	if (gateRefusal) return refused(gateRefusal)
 
 	const thread = await threadPromise
+	throwIfAborted(request.signal)
 
 	// A thread that exists must belong to the turn's resource; one that does not yet is the caller's to create.
 	if (thread && thread.resourceId !== threadKey.resourceId) {
@@ -422,6 +423,7 @@ async function admitAndRun<TAuth, TBody extends ChatTurnBody, TScope>(
 			})
 		)
 		const { requestContext, plan } = prepared
+		throwIfAborted(request.signal)
 		const labels = prepared.labels ?? {}
 
 		// The reserved keys force every memory operation in the run onto this thread.
@@ -875,21 +877,25 @@ interface StageClock {
 	readonly stageMs: Partial<Record<ChatTurnStage, number>>
 }
 
+/** Stops a turn whose caller already went away, before it spends more work. */
+function throwIfAborted(signal: AbortSignal): void {
+	if (signal.aborted) {
+		throw signal.reason instanceof Error
+			? signal.reason
+			: new DOMException(
+					'The chat turn was aborted before starting.',
+					'AbortError'
+				)
+	}
+}
+
 function stageClock(now: () => number, signal: AbortSignal): StageClock {
 	const stageMs: Partial<Record<ChatTurnStage, number>> = {}
 
 	return {
 		stageMs,
 		async atStage(stage, work) {
-			if (signal.aborted) {
-				throw signal.reason instanceof Error
-					? signal.reason
-					: new DOMException(
-							'The chat turn was aborted before starting.',
-							'AbortError'
-						)
-			}
-
+			throwIfAborted(signal)
 			const startedAt = now()
 
 			try {

@@ -97,6 +97,7 @@ Where a line names no replacement, there is none: nothing used it.
 - **`createThreadLock` runs on the coordinator's scripts.** Its Redis key, value (a bare token), 30 s TTL and release are unchanged, so replicas on 0.13 and 0.14 share locks during a rolling deploy.
 - **The session no longer unwraps a `run_page_action` call.** A client action registered under that name now runs as itself.
 - **`sweepAbandonedRuns` keeps going when releasing a lock fails** after it deleted a run, instead of failing the sweep.
+- **A query embedding cached in the JSON format of 0.10 and earlier reads as a miss** and is embedded again once. Values written since 0.11 (`f32:`) read as before.
 - **`createChatAgent` always adds Mastra's `PrefillErrorHandler`.** If you also pass one in `errorProcessors`, remove yours.
 
 ### Check afterwards

@@ -103,7 +103,7 @@ function fromSend(
 			void (await send('XADD', [key, '*', 'd', value])),
 		xread: async (key, afterId) =>
 			parseXread(await send('XREAD', ['STREAMS', key, afterId])),
-		eval: (script, keys, args) =>
+		eval: async (script, keys, args) =>
 			send('EVAL', [script, String(keys.length), ...keys, ...args.map(String)]),
 		...rest
 	}
@@ -226,7 +226,7 @@ export function upstashRedis(
 		},
 		xadd: async (key, value) =>
 			void (await redis().xadd(key, '*', { d: value })),
-		eval: (script, keys, args) =>
+		eval: async (script, keys, args) =>
 			redis().eval(script, [...keys], args.map(String)),
 		async reader() {
 			let closed = false

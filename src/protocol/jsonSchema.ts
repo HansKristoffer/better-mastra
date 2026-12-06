@@ -102,8 +102,6 @@ export function withoutProperties<T extends Readonly<JsonSchemaObject>>(
 	schema: T,
 	names: readonly string[]
 ): T {
-	if (names.length === 0 || !isRecord(schema.properties)) return schema
-
 	const { required, ...rest } = schema
 	const visibleRequired = Array.isArray(required)
 		? required.filter((name) => !names.includes(name))
@@ -111,7 +109,10 @@ export function withoutProperties<T extends Readonly<JsonSchemaObject>>(
 
 	return {
 		...rest,
-		properties: omit(schema.properties, names),
+		properties: omit(
+			isRecord(schema.properties) ? schema.properties : {},
+			names
+		),
 		...(visibleRequired.length > 0 && { required: visibleRequired })
 	} as unknown as T
 }

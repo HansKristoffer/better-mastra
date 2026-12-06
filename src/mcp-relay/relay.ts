@@ -10,8 +10,6 @@ import {
 } from '@modelcontextprotocol/client'
 import { anySignal, isRecord, raceAbort } from 'hanzio'
 
-import { withoutProperties } from '../protocol/jsonSchema.js'
-
 /** How long one discovery may take in all, connecting and every `tools/list` page, before the host goes on without the remote. */
 const DISCOVERY_TIMEOUT_MS = 5_000
 
@@ -213,7 +211,7 @@ export function createMcpRelay<Caller>(
 						...tool,
 						name,
 						...(renamed.description && { description: renamed.description }),
-						inputSchema: withoutProperties(tool.inputSchema, hiddenNames)
+						inputSchema: withoutInputs(tool.inputSchema, hiddenNames)
 					}
 				}
 			]
@@ -330,18 +328,14 @@ export function createMcpRelay<Caller>(
 			let headers: Record<string, string>
 			let input: Record<string, unknown> | undefined
 			try {
-				try {
-					headers = await options.headers(caller, { signal: callSignal })
-					input = await fillHiddenInputs(
-						args,
-						tool,
-						options.hiddenInputs,
-						caller
-					)
-				} catch (error) {
-					return credentialsFailed(error)
-				}
+				headers = await options.headers(caller, { signal: callSignal })
+				input = await fillHiddenInputs(args, tool, options.hiddenInputs, caller)
+			} catch (error) {
+				clearTimeout(timer)
+				return credentialsFailed(error)
+			}
 
+			try {
 				try {
 					try {
 						return await attempt(headers)
@@ -537,4 +531,17 @@ function httpStatusOf(error: unknown) {
 
 function toolError(text: string): CallToolResult {
 	return { content: [{ type: 'text', text }], isError: true }
+}
+
+/** The schema without the hidden inputs, in `properties` and in `required`. */
+function withoutInputs(
+	schema: Tool['inputSchema'],
+	names: readonly string[]
+): Tool['inputSchema'] {
+	if (names.length === 0 || !schema?.properties) return schema
+	const properties = Object.fromEntries(
+		Object.entries(schema.properties).filter(([key]) => !names.includes(key))
+	)
+	const required = schema.required?.filter((key) => !names.includes(key))
+	return { ...schema, properties, ...(required && { required }) }
 }
