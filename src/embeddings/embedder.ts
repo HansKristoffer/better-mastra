@@ -7,12 +7,15 @@ import {
 	type TelemetryOptions
 } from 'ai'
 import {
+	anySignal,
 	backgroundPromise,
 	chunkArray,
 	normalizeWhitespace,
 	pMap,
+	raceAbort,
 	stableStringify
 } from 'hanzio'
+import { lastAttemptError } from '../models/billing-error.js'
 import { errorAttributes, type Logger, silentLogger } from '../models/route.js'
 import { BoundedPromiseCache } from './bounded-promise-cache.js'
 
@@ -34,19 +37,12 @@ function encodeVector(vector: readonly number[]): string {
 }
 
 function decodeVector(raw: string): number[] | null {
-	if (raw.startsWith(FLOAT32_CACHE_PREFIX)) {
-		const buf = Buffer.from(raw.slice(FLOAT32_CACHE_PREFIX.length), 'base64')
-		if (buf.byteLength === 0 || buf.byteLength % 4 !== 0) return null
-		const copy = new Uint8Array(buf.byteLength)
-		copy.set(buf)
-		return Array.from(new Float32Array(copy.buffer))
-	}
-	const parsed: unknown = JSON.parse(raw)
-	return Array.isArray(parsed) &&
-		parsed.length > 0 &&
-		parsed.every((value) => typeof value === 'number')
-		? (parsed as number[])
-		: null
+	if (!raw.startsWith(FLOAT32_CACHE_PREFIX)) return null
+	const buf = Buffer.from(raw.slice(FLOAT32_CACHE_PREFIX.length), 'base64')
+	if (buf.byteLength === 0 || buf.byteLength % 4 !== 0) return null
+	const copy = new Uint8Array(buf.byteLength)
+	copy.set(buf)
+	return Array.from(new Float32Array(copy.buffer))
 }
 
 /** A shared cache for query embeddings; Redis `get`/`setex` fit as they are. */
@@ -86,7 +82,7 @@ function modelIdOf(model: EmbeddingModel) {
 }
 
 /** Case and whitespace do not change what a search query means. */
-export function queryEmbeddingCacheKey(
+function queryEmbeddingCacheKey(
 	modelId: string,
 	query: string,
 	prefix = 'qemb',
@@ -273,9 +269,7 @@ const INPUT_PROBLEM =
  * parameter) is not.
  */
 export function isRejectedEmbeddingInput(error: unknown): boolean {
-	// A 400 after retried failures arrives as the AI SDK's RetryError.
-	const cause =
-		error instanceof Error && 'lastError' in error ? error.lastError : error
+	const cause = lastAttemptError(error)
 	if (!APICallError.isInstance(cause) || cause.statusCode !== 400) return false
 	return INPUT_PROBLEM.test(`${cause.message} ${cause.responseBody ?? ''}`)
 }
@@ -409,23 +403,23 @@ export function createEmbedder<
 		hedgeAfterMs: number | undefined,
 		context: TContext | undefined
 	) {
-		const settled = new AbortController()
-		const deadline = new AbortController()
+		const settled =
+			hedgeAfterMs === undefined ? undefined : new AbortController()
 		const timeoutMs = input.queryTimeoutMs
+		const deadline = timeoutMs === undefined ? undefined : new AbortController()
 		const timer =
-			timeoutMs === undefined
-				? undefined
-				: setTimeout(
-						() =>
-							deadline.abort(
-								new Error(`Query embedding timed out after ${timeoutMs}ms`)
-							),
-						timeoutMs
-					)
-		const signals = [
-			...(hedgeAfterMs === undefined ? [] : [settled.signal]),
-			...(timeoutMs === undefined ? [] : [deadline.signal])
-		]
+			deadline &&
+			setTimeout(
+				() =>
+					deadline.abort(
+						new Error(`Query embedding timed out after ${timeoutMs}ms`)
+					),
+				timeoutMs
+			)
+		const abortSignal =
+			settled || deadline
+				? anySignal(settled?.signal, deadline?.signal)
+				: undefined
 		// Each answer is checked before it can win, so a malformed one leaves the race to the other.
 		const send = (attempt: number) =>
 			timed({ kind: 'query', inputs: [value], attempt, context }, async () => {
@@ -436,7 +430,7 @@ export function createEmbedder<
 					...(input.queryMaxRetries !== undefined && {
 						maxRetries: input.queryMaxRetries
 					}),
-					...(signals.length > 0 && { abortSignal: AbortSignal.any(signals) })
+					...(abortSignal && { abortSignal })
 				})
 				checked(result.embedding)
 				return result
@@ -457,24 +451,14 @@ export function createEmbedder<
 
 		const work = attempts()
 		try {
-			if (timeoutMs === undefined) return await work
 			// The deadline holds even for a model that ignores the abort.
-			return await Promise.race([
-				work,
-				new Promise<never>((_, reject) => {
-					deadline.signal.addEventListener(
-						'abort',
-						() => reject(deadline.signal.reason),
-						{ once: true }
-					)
-				})
-			])
+			return await raceAbort(work, deadline?.signal)
 		} catch (error) {
 			throw error instanceof AggregateError ? error.errors[0] : error
 		} finally {
 			work.catch(() => {})
 			clearTimeout(timer)
-			settled.abort()
+			settled?.abort()
 		}
 	}
 
@@ -679,9 +663,7 @@ export function createEmbedder<
 		 * waiting on the shared cache or the provider: a remembered vector or
 		 * a request already in flight.
 		 */
-		hasCachedQuery: (value: string) => memory.has(queryKey(capped(value))),
-		/** Drops the in-process query cache. */
-		clearCache: () => memory.clear()
+		hasCachedQuery: (value: string) => memory.has(queryKey(capped(value)))
 	}
 }
 
