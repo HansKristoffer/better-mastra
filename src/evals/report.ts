@@ -4,7 +4,6 @@ import {
 	isRecord,
 	keyBy,
 	mapValues,
-	recordFromKeys,
 	sortBy,
 	sumBy
 } from 'hanzio'
@@ -261,45 +260,4 @@ export function formatModelComparison(reports: readonly EvalReport[]) {
 	]
 		.map((cells) => `| ${cells.join(' | ')} |`)
 		.join('\n')
-}
-
-/**
- * Precision and recall per label of labelled runs (what a memory extractor
- * kept against what it should keep), plus how often the kept set agrees.
- */
-export function scoreLabels<L extends string>(
-	labels: readonly L[],
-	runs: readonly { id: string; expected: readonly L[]; kept: readonly L[] }[]
-) {
-	const agrees = (run: (typeof runs)[number]) => {
-		const kept = new Set(run.kept)
-		const expected = new Set(run.expected)
-		if (kept.size !== expected.size) return false
-		for (const label of kept) {
-			if (!expected.has(label)) return false
-		}
-		return true
-	}
-	const shareOr0 = (part: number, whole: number) => share(part, whole) ?? 0
-	return {
-		runs: runs.length,
-		keepRate: shareOr0(
-			runs.filter((run) => run.kept.length > 0).length,
-			runs.length
-		),
-		agreement: shareOr0(runs.filter(agrees).length, runs.length),
-		labels: recordFromKeys(labels, (label) => {
-			const kept = runs.filter((run) => run.kept.includes(label))
-			const shouldKeep = runs.filter((run) => run.expected.includes(label))
-			const correct = kept.filter((run) => run.expected.includes(label))
-			return {
-				kept: kept.length,
-				shouldKeep: shouldKeep.length,
-				keptCorrectly: correct.length,
-				precision: share(correct.length, kept.length),
-				recall: share(correct.length, shouldKeep.length)
-			}
-		}),
-		failures: runs.filter((run) => !agrees(run))
-	}
 }

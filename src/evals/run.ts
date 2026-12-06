@@ -1,5 +1,4 @@
 import { RequestContext } from '@mastra/core/request-context'
-import type { Tool } from '@mastra/core/tools'
 import {
 	getToolName,
 	isTextUIPart,
@@ -19,43 +18,8 @@ import {
 } from './case.js'
 import type { LlmUsageTotals } from '../models/pricing.js'
 import type { LlmCost } from '../models/route.js'
-import { DRY_RUN_KEY, dryRunResult } from '../tools/dryRun.js'
+import { markDryRun } from '../tools/dryRun.js'
 import { type RunUsage, readStreamTextUsage } from '../usage/stream.js'
-
-/**
- * Request-context key an eval run sets: write tools wrapped in
- * `withEvalDryRun`, and tools of `better-mastra/tools` (`isDryRun`), record
- * the call and return a marker instead of writing, so a case can run again
- * and again against the same seeded data. No route sets it.
- */
-export const EVAL_DRY_RUN_KEY = DRY_RUN_KEY
-
-/** @deprecated `isDryRun` from `better-mastra/tools`, which reads the same key. */
-export function isEvalDryRun(
-	requestContext: { get(key: string): unknown } | undefined,
-	key = EVAL_DRY_RUN_KEY
-) {
-	return requestContext?.get(key) === true
-}
-
-/**
- * The tool, answering with a dry-run marker inside an eval run instead of
- * writing. A copy of the same class, so a Mastra `Tool` stays one.
- * @deprecated `defineTool` from `better-mastra/tools` honours the dry run itself.
- */
-export function withEvalDryRun<T extends Pick<Tool, 'id' | 'execute'>>(
-	tool: T,
-	key = EVAL_DRY_RUN_KEY
-): T {
-	const execute = tool.execute
-	if (!execute) return tool
-	return Object.assign(Object.create(Object.getPrototypeOf(tool)), tool, {
-		execute: ((input, context) =>
-			isEvalDryRun(context?.requestContext, key)
-				? Promise.resolve(dryRunResult(tool.id))
-				: execute(input, context)) as typeof execute
-	}) as T
-}
 
 /** Token usage of one model call or one turn, as the turn reports it. */
 export type EvalUsage = {
@@ -151,7 +115,6 @@ export type RunEvalCaseOptions<C extends EvalCase<unknown>> = {
 		call: { name: string; input: unknown },
 		testCase: C
 	) => unknown
-	dryRunKey?: string
 	/** USD for the usage, or null when unknown; the registry's `llms.cost` as it is. */
 	cost?: (
 		usage: EvalCostInput,
@@ -240,7 +203,7 @@ export async function runEvalCase<C extends EvalCase<unknown>>(
 	const timeoutMs = options.timeoutMs ?? 120_000
 	const threadId = crypto.randomUUID()
 	const requestContext = new RequestContext()
-	requestContext.set(options.dryRunKey ?? EVAL_DRY_RUN_KEY, true)
+	markDryRun(requestContext)
 	const turns: EvalTurn[] = []
 	const transcript: UIMessage[] = []
 

@@ -3,14 +3,12 @@ import { describe, expect, test } from 'bun:test'
 import { simulateReadableStream, type UIMessageChunk } from 'ai'
 import type { EvalCase } from './case.js'
 import {
-	EVAL_DRY_RUN_KEY,
 	type EvalCostInput,
 	type EvalTurnInput,
 	type EvalTurnResult,
 	mapWithConcurrency,
 	runEvalCase,
-	toEvalUsage,
-	withEvalDryRun
+	toEvalUsage
 } from './run.js'
 import type { LlmRegistry } from '../models/registry.js'
 import type { ChatTurnResult } from '../turn/runChatTurn.js'
@@ -92,8 +90,7 @@ describe('running an eval case', () => {
 			[false, 1]
 		])
 		expect(calls[2]?.page).toEqual({ path: '/deals' })
-		expect(calls[0]?.requestContext.get(EVAL_DRY_RUN_KEY)).toBe(true)
-		// Tools of better-mastra/tools see the same run as dry.
+		// Tools of better-mastra/tools see the run as dry.
 		expect(isDryRun(calls[0]?.requestContext)).toBe(true)
 		// A resubmit sends the answered client action back.
 		expect(calls[1]?.messages[1]?.parts).toContainEqual(
@@ -309,38 +306,6 @@ test('toEvalUsage reports no tokens for a run that reported none', () => {
 	expect(toEvalUsage({ totalUsage: undefined, steps: [] })).toEqual({
 		steps: []
 	})
-})
-
-test('a dry-run tool answers with a marker inside an eval run only', async () => {
-	const tool = withEvalDryRun({
-		id: 'deal.markWon',
-		execute: async (_input: unknown, _context: unknown): Promise<unknown> => ({
-			written: true
-		})
-	})
-	const context = (dryRun: boolean) =>
-		({ requestContext: new Map([[EVAL_DRY_RUN_KEY, dryRun]]) }) as never
-	expect(await tool.execute?.({} as never, context(true))).toEqual(
-		expect.objectContaining({ dryRun: true, tool: 'deal.markWon' })
-	)
-	expect(await tool.execute?.({} as never, context(false))).toEqual({
-		written: true
-	})
-})
-
-test('a dry-run Mastra tool stays an instance of its class', () => {
-	class Tool {
-		id = 'deal.markWon'
-		execute = async () => ({ written: true })
-		describe() {
-			return this.id
-		}
-	}
-
-	const wrapped = withEvalDryRun(new Tool())
-
-	expect(wrapped).toBeInstanceOf(Tool)
-	expect(wrapped.describe()).toBe('deal.markWon')
 })
 
 test('mapWithConcurrency keeps order with a bounded pool', async () => {

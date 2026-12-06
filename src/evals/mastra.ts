@@ -1,33 +1,24 @@
 /**
  * The Mastra-native path: `runEvals`, datasets and experiments are Mastra's;
- * this is the glue both apps wrote around them. Reading a scorer run, the
- * hard checks as a scorer, datasets kept equal to a case file by
- * `externalId`, chat turns copied into a dataset with their tool results as
- * mocks, and replaying recorded tool reads with Mastra's mock matcher.
+ * this is the glue apps wrote around them. Reading a scorer run, datasets
+ * kept equal to a case file by `externalId`, and chat turns copied into a
+ * dataset with their tool results as mocks.
  */
-import type { Agent, MastraDBMessage } from '@mastra/core/agent'
-import type { Dataset } from '@mastra/core/datasets'
-import {
-	type ItemToolMock,
-	type ToolMockResolution,
-	ToolMockMatcher
+import type { MastraDBMessage } from '@mastra/core/agent'
+import type {
+	Dataset,
+	ToolMockMatcher,
+	ToolMockResolution
 } from '@mastra/core/datasets'
-import {
-	createScorer,
-	type MastraScorer,
-	notScorable,
-	type ScorerRunInputForAgent
-} from '@mastra/core/evals'
+import type { MastraScorer, ScorerRunInputForAgent } from '@mastra/core/evals'
 import type { Mastra } from '@mastra/core/mastra'
-import type { RequestContext } from '@mastra/core/request-context'
 import type {
 	DatasetItem,
 	DatasetItemPayload,
 	DatasetItemToolMock
 } from '@mastra/core/storage'
-import { isRecord, mapValues, stableStringify, typedSwitch } from 'hanzio'
-import type { EvalCase, EvalToolCall, EvalTrace } from './case.js'
-import { checkTrace, type EvalCheckOptions } from './checks.js'
+import { isRecord, stableStringify, typedSwitch } from 'hanzio'
+import type { EvalToolCall, EvalTrace } from './case.js'
 
 /** The scorer type `runEvals` and experiments take. */
 // biome-ignore lint/suspicious/noExplicitAny: runEvals and experiments take MastraScorer<any, any, any, any>, which a narrower scorer type does not satisfy
@@ -209,151 +200,12 @@ export function traceOfRun(run: ScorerRun, modelId = 'unknown'): EvalTrace {
 	}
 }
 
-/**
- * The hard checks as a Mastra scorer: 1 when every check passes, else 0 with
- * the failed checks as the reason. Mastra's `checks.calledTool()` scorers
- * share one id and overwrite each other, so this gives one clean 1 or 0.
- */
-export function createChecksScorer<C extends EvalCase<unknown>>(options: {
-	id?: string
-	name?: string
-	/** The case a run belongs to, usually by its ground truth; undefined is not scorable. */
-	caseOf: (run: ScorerRun) => C | undefined
-	checks?: EvalCheckOptions
-}): EvalScorer {
-	return createScorer({
-		id: options.id ?? 'eval-checks',
-		name: options.name ?? 'Hard checks',
-		description: 'Whether the run passes every hard check of its case.',
-		type: 'agent'
-	})
-		.preprocess(({ run }) => {
-			const testCase = options.caseOf(run as ScorerRun)
-			if (!testCase) return notScorable('The run has no eval case.')
-			const failed = checkTrace(
-				testCase,
-				traceOfRun(run as ScorerRun),
-				options.checks
-			).filter((check) => !check.pass)
-			return {
-				score: failed.length === 0 ? 1 : 0,
-				reason: failed.length
-					? failed
-							.map((check) =>
-								check.detail ? `${check.check} (${check.detail})` : check.check
-							)
-							.join('; ')
-					: 'Every check passes.'
-			}
-		})
-		.generateScore(({ results }) => results.preprocessStepResult.score)
-		.generateReason(({ results }) => results.preprocessStepResult.reason)
-}
-
-/**
- * 1 when no tool call of the run failed, else 0 with the failed tools as the
- * reason. Use it in place of `checks.noToolErrors()` from `@mastra/evals`,
- * which counts a call waiting for the user's approval as a failure: an eval
- * never approves, so that call is what the answer proposes.
- */
-export function createNoToolErrorsScorer(
-	options: { id?: string; name?: string } = {}
-): EvalScorer {
-	return createScorer({
-		id: options.id ?? 'eval-no-tool-errors',
-		name: options.name ?? 'No tool errors',
-		description:
-			'Whether every tool call of the run succeeded; a call waiting for approval is a proposal, not an error.',
-		type: 'agent'
-	})
-		.preprocess(({ run }) => ({
-			failed: readRunOutput((run as ScorerRun).output).failedCalls.map(
-				(call) => call.toolName
-			)
-		}))
-		.generateScore(({ results }) =>
-			results.preprocessStepResult.failed.length === 0 ? 1 : 0
-		)
-		.generateReason(({ results }) => {
-			const { failed } = results.preprocessStepResult
-			return failed.length === 0
-				? 'No tool call failed.'
-				: `Failed tool calls: ${failed.join(', ')}.`
-		})
-}
-
-/**
- * 1 when the run called the tool, else 0. Its id holds the tool's name
- * (`eval-called-<tool>`), so several of them score one run side by side:
- * `checks.calledTool()` from `@mastra/evals` gives every one the same id, and
- * each overwrites the one before it.
- */
-export function createCalledToolScorer(
-	toolName: string,
-	options: { id?: string; name?: string } = {}
-): EvalScorer {
-	return createScorer({
-		id: options.id ?? `eval-called-${toolName}`,
-		name: options.name ?? `Called ${toolName}`,
-		description: `Whether the run called ${toolName}.`,
-		type: 'agent'
-	})
-		.preprocess(({ run }) => ({
-			called: readRunOutput((run as ScorerRun).output).calledTools
-		}))
-		.generateScore(({ results }) =>
-			results.preprocessStepResult.called.includes(toolName) ? 1 : 0
-		)
-		.generateReason(({ results }) => {
-			const { called } = results.preprocessStepResult
-			return called.includes(toolName)
-				? `The run called ${toolName}.`
-				: `The run did not call ${toolName}; it called ${called.join(', ') || 'no tool'}.`
-		})
-}
-
 export type DatasetDefinition = {
 	id: string
 	name: string
 	description: string
 }
 export type DatasetItemWithId = DatasetItemPayload & { externalId: string }
-
-/**
- * A case as a dataset item: its turns as input, its id and expectation as
- * ground truth, and who it runs as as metadata.
- */
-export function toDatasetItem(
-	testCase: EvalCase<unknown>,
-	metadata: Record<string, unknown> = {}
-): DatasetItemWithId {
-	return {
-		externalId: testCase.id,
-		input: testCase.turns,
-		groundTruth: { caseId: testCase.id, expect: testCase.expect },
-		metadata: {
-			persona: testCase.persona,
-			language: testCase.language,
-			bucket: testCase.bucket,
-			suites: testCase.suites,
-			tags: testCase.tags ?? [],
-			...metadata
-		}
-	}
-}
-
-/**
- * The case a run belongs to, by its ground truth's `caseId`, read from the
- * case file so a stale dataset is scored by the reviewed cases.
- */
-export function caseOfRun<C extends EvalCase<unknown>>(
-	run: Pick<ScorerRun, 'groundTruth'>,
-	cases: readonly C[]
-): C | undefined {
-	const truth = run.groundTruth as { caseId?: unknown } | undefined
-	if (typeof truth?.caseId !== 'string') return undefined
-	return cases.find((testCase) => testCase.id === truth.caseId)
-}
 
 /** The dataset with the definition's id, created when it does not exist yet. */
 export async function findOrCreateDataset(
@@ -552,144 +404,6 @@ function hookResult(resolution: ToolMockResolution) {
 		}),
 		live: () => undefined
 	})
-}
-
-/** What an experiment hands its task for one item. */
-export type ExperimentTaskArgs = {
-	input: unknown
-	groundTruth?: unknown
-	metadata?: Record<string, unknown>
-	signal?: AbortSignal
-}
-
-/** One item's run as the app prepared it. */
-export type PreparedExperimentRun = {
-	/** The run's request context, with whatever the app keeps beside it (a turn plan, a caller). */
-	// biome-ignore lint/suspicious/noExplicitAny: a typed and an untyped RequestContext are both assignable only to this
-	requestContext: RequestContext<any>
-	/** The thread the item's turns share. Without it each turn runs without memory. */
-	memory?: { thread: string; resource: string }
-	/** Messages put first in the output, for scorers that read what the model was told (a per-request signal). */
-	outputPrefix?: readonly MastraDBMessage[]
-	/** The item's tool mocks; calls are then served one at a time, in order. */
-	toolMocks?: {
-		mocks?: readonly DatasetItemToolMock[] | null
-		unmockedToolPolicy?: 'allow' | 'deny' | null
-	}
-}
-
-/**
- * An experiment task that runs each item through the agent with a request
- * context the app prepared. An experiment's agent target builds the request
- * context from plain values, so what a production turn keeps beside it (the
- * turn plan `runChatTurn` remembers, a caller in a holder) is missing and the
- * agent cannot run. This task prepares the item as your production turn does,
- * sends the item's turns (a string, or a list of strings as `toDatasetItem`
- * writes them) on one thread, and returns the output messages scorers read.
- * A call that matches none of the item's mocks, under policy `deny`, fails
- * the item.
- *
- * `dataset.startExperiment({ task: createExperimentTask({ agent, prepare }), scorers })`
- */
-export function createExperimentTask(options: {
-	agent: Pick<Agent, 'generate'>
-	prepare: (
-		args: ExperimentTaskArgs
-	) => PreparedExperimentRun | Promise<PreparedExperimentRun>
-}): (args: ExperimentTaskArgs) => Promise<MastraDBMessage[]> {
-	return async (args) => {
-		const prepared = await options.prepare(args)
-		const matcher = new ToolMockMatcher(
-			prepared.toolMocks?.mocks ? [...prepared.toolMocks.mocks] : undefined,
-			prepared.toolMocks?.unmockedToolPolicy ?? 'allow'
-		)
-		const output = [...(prepared.outputPrefix ?? [])]
-
-		for (const turn of turnsOfInput(args.input)) {
-			const result = await options.agent.generate(turn, {
-				requestContext: prepared.requestContext,
-				...(prepared.memory && { memory: prepared.memory }),
-				...(args.signal && { abortSignal: args.signal }),
-				returnScorerData: true,
-				...toolMockOptions(matcher)
-			})
-
-			output.push(...(result.scoringData?.output ?? []))
-		}
-
-		const { failure } = matcher.report()
-		if (failure) {
-			throw new Error(
-				`The run called ${failure.toolName} without a matching mock (${failure.code}).`
-			)
-		}
-
-		return output
-	}
-}
-
-function turnsOfInput(input: unknown): string[] {
-	const turns = Array.isArray(input) ? input : [input]
-	const texts = turns.map((turn) =>
-		isRecord(turn) && typeof turn.text === 'string' ? turn.text : turn
-	)
-	if (texts.length === 0 || !texts.every((text) => typeof text === 'string')) {
-		throw new Error(
-			"An experiment item's input must be a message or a list of messages."
-		)
-	}
-	return texts
-}
-
-export type RecordedToolRead = {
-	toolName: string
-	input: unknown
-	output: unknown
-}
-
-type Executable = { execute?: (input: never, context: never) => unknown }
-
-/**
- * The tools with every execute served from recorded reads: each keeps its
- * name, description and schemas, so the model sees the tools it decided
- * with. A call that matches no read (strict arguments) gets an error back
- * and is recorded, as `unmockedToolPolicy: 'deny'` would.
- */
-export function replayRecordedTools<T extends Record<string, Executable>>(
-	tools: T,
-	reads: readonly RecordedToolRead[],
-	matchArgs: ItemToolMock['matchArgs'] = 'strict'
-) {
-	const matcher = new ToolMockMatcher(
-		reads.map((read) => ({
-			toolName: read.toolName,
-			args: isRecord(read.input) ? read.input : {},
-			output: read.output,
-			matchArgs
-		})),
-		'deny'
-	)
-	const unmatched: { toolName: string; input: unknown; code: string }[] = []
-	const serve = (toolName: string) => async (input: unknown) => {
-		const unmatchedRead = (code: string) => {
-			unmatched.push({ toolName, input, code })
-			return { error: `No recorded read matches this call (${code}).` }
-		}
-		return typedSwitch(matcher.resolve(toolName, input), 'kind', {
-			serve: (serve) => serve.output,
-			fail: (fail) => unmatchedRead(fail.code),
-			live: () => unmatchedRead('TOOL_MOCK_NOT_DECLARED')
-		})
-	}
-	return {
-		// A copy with the same prototype and fields, so the real tool stays as it was.
-		tools: mapValues(tools, (tool, name) =>
-			Object.assign(Object.create(Object.getPrototypeOf(tool)), tool, {
-				execute: serve(name)
-			})
-		) as T,
-		unmatchedCalls: () => [...unmatched]
-	}
 }
 
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1'])
