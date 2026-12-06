@@ -8,7 +8,6 @@
  * both options; give them Mastra's processor instead.
  */
 
-import type { InputProcessor } from '@mastra/core/processors'
 import { createTool, type Tool } from '@mastra/core/tools'
 import { z } from 'zod'
 import { sortBy } from 'hanzio'
@@ -142,21 +141,13 @@ export function deferredToolSearch(
 		/** The search tool's description. */
 		readonly describe?: string
 		readonly rank?: DeferredToolRanking
-		/**
-		 * When `false`, returns plain text listing matched tool names instead of
-		 * Anthropic `tool-reference` blocks (used with `createDeferredToolSupport`
-		 * on non-Anthropic providers). Defaults to `true`.
-		 */
-		readonly anthropicToolReferences?: boolean
 	} = {}
 ): AnyTool {
-	const useReferences = options.anthropicToolReferences !== false
-	const cacheKey = `${useReferences ? 'ref' : 'txt'}\0${key}`
-	const cached = searchTools.get(cacheKey)
+	const cached = searchTools.get(key)
 
 	if (cached) {
-		searchTools.delete(cacheKey)
-		searchTools.set(cacheKey, cached)
+		searchTools.delete(key)
+		searchTools.set(key, cached)
 		return cached
 	}
 
@@ -178,22 +169,15 @@ export function deferredToolSearch(
 
 			if (found.length === 0) return { type: 'text', value: NO_MATCH } as never
 
-			return (
-				useReferences
-					? {
-							type: 'content',
-							value: found.map((toolName) => ({
-								type: 'custom',
-								providerOptions: {
-									anthropic: { type: 'tool-reference', toolName }
-								}
-							}))
-						}
-					: {
-							type: 'text',
-							value: `Loaded tools: ${found.join(', ')}. You can call them now.`
-						}
-			) as never
+			return {
+				type: 'content',
+				value: found.map((toolName) => ({
+					type: 'custom',
+					providerOptions: {
+						anthropic: { type: 'tool-reference', toolName }
+					}
+				}))
+			} as never
 		}
 	}) as AnyTool
 
@@ -201,115 +185,9 @@ export function deferredToolSearch(
 		const oldest = searchTools.keys().next().value
 		if (oldest !== undefined) searchTools.delete(oldest)
 	}
-	searchTools.set(cacheKey, tool)
+	searchTools.set(key, tool)
 
 	return tool
-}
-
-/**
- * Provider-aware deferred tools: on Anthropic direct (`deferLoading: true`),
- * every deferred tool stays in `tools` with Anthropic's `defer_loading` and
- * `search_tools` returns tool references so the prompt cache never changes. On
- * other providers, only `search_tools` is mounted initially and a lightweight
- * input processor mounts tools returned by `search_tools` on subsequent steps.
- */
-export function createDeferredToolSupport(options: {
-	readonly key: string
-	readonly entries: readonly DeferredToolEntry[]
-	/** True for `anthropic-direct` (supports `defer_loading` + `tool-reference`). */
-	readonly supportsAnthropicDeferLoading: boolean
-	readonly topK?: number
-	readonly describe?: string
-	readonly rank?: DeferredToolRanking
-}): {
-	readonly tools: Record<string, AnyTool>
-	readonly inputProcessors: readonly InputProcessor[]
-} {
-	if (options.entries.length === 0) {
-		return { tools: {}, inputProcessors: [] }
-	}
-
-	if (options.supportsAnthropicDeferLoading) {
-		const tools: Record<string, AnyTool> = {
-			search_tools: deferredToolSearch(options.key, options.entries, {
-				...(options.topK !== undefined && { topK: options.topK }),
-				...(options.describe !== undefined && { describe: options.describe }),
-				...(options.rank !== undefined && { rank: options.rank }),
-				anthropicToolReferences: true
-			})
-		}
-		for (const entry of options.entries) {
-			tools[entry.name] = deferredTool(entry.tool)
-		}
-		return { tools, inputProcessors: [] }
-	}
-
-	const byName = new Map(
-		options.entries.map((entry) => [entry.name, entry.tool])
-	)
-	const search = deferredToolSearch(options.key, options.entries, {
-		...(options.topK !== undefined && { topK: options.topK }),
-		...(options.describe !== undefined && { describe: options.describe }),
-		...(options.rank !== undefined && { rank: options.rank }),
-		anthropicToolReferences: false
-	})
-
-	const revealProcessor: InputProcessor = {
-		id: 'better-mastra-deferred-tools',
-		processInputStep: ({ messages, tools }) => {
-			const revealed = findRevealedToolNames(messages)
-			if (revealed.size === 0) return
-
-			const nextTools: Record<string, unknown> = { ...(tools ?? {}) }
-			let changed = false
-			for (const name of revealed) {
-				if (name in nextTools) continue
-				const found = byName.get(name)
-				if (found) {
-					nextTools[name] = found
-					changed = true
-				}
-			}
-			if (changed) return { tools: nextTools as never }
-		}
-	}
-
-	return {
-		tools: { search_tools: search },
-		inputProcessors: [revealProcessor]
-	}
-}
-
-function findRevealedToolNames(messages: readonly unknown[]): Set<string> {
-	const found = new Set<string>()
-	for (const message of messages) {
-		if (!message || typeof message !== 'object') continue
-		const content = (message as { content?: { parts?: readonly unknown[] } })
-			.content
-		const parts = Array.isArray(content)
-			? content
-			: Array.isArray(content?.parts)
-				? content.parts
-				: []
-		for (const part of parts) {
-			if (!part || typeof part !== 'object') continue
-			const p = part as {
-				type?: string
-				toolInvocation?: { toolName?: string; result?: unknown }
-				toolName?: string
-				output?: unknown
-				result?: unknown
-			}
-			const toolName = p.toolInvocation?.toolName ?? p.toolName
-			if (toolName !== 'search_tools') continue
-			const result = p.toolInvocation?.result ?? p.output ?? p.result
-			const parsed = searchOutputSchema.safeParse(result)
-			if (parsed.success) {
-				for (const name of parsed.data.found) found.add(name)
-			}
-		}
-	}
-	return found
 }
 
 function stem(word: string): string {

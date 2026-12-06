@@ -21,6 +21,7 @@
 import type { Processor, ProcessLLMRequestArgs } from '@mastra/core/processors'
 import type { RequestContext } from '@mastra/core/request-context'
 import type { TextUIPart, UIMessage } from 'ai'
+import { isRecord, raceAbort, timeoutSignal } from 'hanzio'
 
 import type { AttachmentRefs } from '../protocol/attachments.js'
 
@@ -116,8 +117,6 @@ export interface ChatAttachmentsOptions<TContext> {
 	/** How long the images of one model call may take to read (default 20 s). */
 	readonly imageTimeoutMs?: number
 	readonly logger?: AttachmentLogger
-	/** Reads metadata an earlier version of your code stored under the namespace, for threads stored before you adopted this. */
-	readonly legacy?: (stored: unknown) => StoredAttachment | null
 }
 
 export interface ChatAttachments<TContext> {
@@ -202,23 +201,6 @@ function quoted(value: string): string {
 	)
 }
 
-/** Settles with `value`, or rejects once `signal` aborts, whether or not the code behind it listens. */
-function untilAborted<T>(
-	value: T | PromiseLike<T>,
-	signal: AbortSignal
-): Promise<T> {
-	if (signal.aborted) return Promise.reject(signal.reason)
-
-	return new Promise<T>((resolve, reject) => {
-		const abort = () => reject(signal.reason)
-
-		signal.addEventListener('abort', abort, { once: true })
-		Promise.resolve(value)
-			.then(resolve, reject)
-			.finally(() => signal.removeEventListener('abort', abort))
-	})
-}
-
 // DEFINITION
 
 type Part = UIMessage['parts'][number]
@@ -229,17 +211,10 @@ type LlmUserContent = Extract<LlmPrompt[number], { role: 'user' }>['content']
 const DEFAULT_MAX_PER_REQUEST = 20
 const DEFAULT_IMAGE_TIMEOUT_MS = 20_000
 
-function recordOf(value: unknown): Record<string, unknown> | undefined {
-	return typeof value === 'object' && value !== null
-		? (value as Record<string, unknown>)
-		: undefined
-}
-
-function parseStored(value: unknown): StoredAttachment | null {
-	const stored = recordOf(value)
-
+function parseStored(stored: unknown): StoredAttachment | null {
 	if (
-		typeof stored?.id !== 'string' ||
+		!isRecord(stored) ||
+		typeof stored.id !== 'string' ||
 		stored.id.length === 0 ||
 		typeof stored.name !== 'string' ||
 		typeof stored.mediaType !== 'string' ||
@@ -297,11 +272,9 @@ export function defineChatAttachments<TContext>(
 	const imageTimeoutMs = options.imageTimeoutMs ?? DEFAULT_IMAGE_TIMEOUT_MS
 
 	function attachmentOf(metadata: unknown): StoredAttachment | null {
-		const value = recordOf(recordOf(metadata)?.[namespace])?.attachment
+		const stored = isRecord(metadata) ? metadata[namespace] : undefined
 
-		if (value === undefined) return null
-
-		return parseStored(value) ?? options.legacy?.(value) ?? null
+		return isRecord(stored) ? parseStored(stored.attachment) : null
 	}
 
 	function withoutNamespace(part: Part): Part {
@@ -413,10 +386,7 @@ export function defineChatAttachments<TContext>(
 		ids: readonly string[],
 		args: ProcessLLMRequestArgs
 	) {
-		const timeout = AbortSignal.timeout(imageTimeoutMs)
-		const signal = args.abortSignal
-			? AbortSignal.any([args.abortSignal, timeout])
-			: timeout
+		const signal = timeoutSignal(imageTimeoutMs, args.abortSignal)
 		const failed = (id: string | undefined, error: unknown) => {
 			if (onImageError === 'fail') {
 				throw new Error(
@@ -436,7 +406,7 @@ export function defineChatAttachments<TContext>(
 		let images: ReadonlyMap<string, AttachmentImage | Promise<AttachmentImage>>
 
 		try {
-			images = await untilAborted(
+			images = await raceAbort(
 				options.loadImages(ids, {
 					requestContext: args.requestContext,
 					signal
@@ -459,9 +429,9 @@ export function defineChatAttachments<TContext>(
 				}
 
 				try {
-					const read = await untilAborted(image, signal)
+					const read = await raceAbort(Promise.resolve(image), signal)
 
-					cache.set(id, await untilAborted(toModelData(read, signal), signal))
+					cache.set(id, await raceAbort(toModelData(read, signal), signal))
 				} catch (error) {
 					failed(id, error)
 					cache.set(id, null)

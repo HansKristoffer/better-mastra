@@ -1,7 +1,7 @@
 /**
  * The tool manifest the client reads: every tool by name with its kind,
- * tier, card, the data it invalidates and its own extras, without the tool
- * itself, so a client bundle never imports server code.
+ * tier, card and the data it invalidates, without the tool itself, so a
+ * client bundle never imports server code.
  */
 
 import { isRecord } from 'hanzio'
@@ -20,31 +20,15 @@ export type ToolManifest<TKind extends string = ToolKind> = Readonly<
 	Record<string, ToolManifestEntry<TKind>>
 >
 
-/**
- * Declares a static tool manifest without importing live Mastra/oRPC tool
- * modules, for apps that want `better-mastra-tool-manifest` to run without
- * booting secrets or backend routers.
- */
-export function defineToolManifest<const T extends ToolManifest<string>>(
-	manifest: T
-): T {
-	return manifest
-}
-
-/**
- * The manifest of the definitions, in their order. `kind` names each tool's
- * kind in the app's own words; default `server` or `client`.
- */
-export function buildToolManifest<TKind extends string = ToolKind>(
-	definitions: readonly DefinedTool[],
-	options: { readonly kind?: (definition: DefinedTool) => TKind } = {}
-): ToolManifest<TKind> {
+/** The manifest of the definitions, in their order. */
+export function buildToolManifest(
+	definitions: readonly DefinedTool[]
+): ToolManifest {
 	return Object.fromEntries(
 		definitions.map((definition) => [
 			definition.name,
 			{
-				...definition.manifest,
-				kind: options.kind?.(definition) ?? (definition.kind as TKind),
+				kind: definition.kind,
 				tier: definition.tier,
 				card: definition.card,
 				invalidates: definition.invalidates

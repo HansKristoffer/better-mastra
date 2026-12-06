@@ -1,15 +1,21 @@
 /**
  * The chat's wire contract, for the server and the client alike: the part
  * names a turn streams, the refusal codes, the stop reasons, the turn
- * outcomes, the schemas of a request body and the attachment url codec. It imports only `zod` and the
- * AI SDK's types, so a schema file shared with a browser or React Native
- * bundle can import it. `/turn`, `/client` and `/tools` re-export from here.
+ * outcomes, the schemas of a request body and the attachment url codec. It
+ * imports only `zod` and the AI SDK's types, so a schema file shared with a
+ * browser or React Native bundle can import it. `/turn` and `/client`
+ * re-export from here.
  */
 
 import type { UIMessage } from 'ai'
 import { z } from 'zod'
 
-export * from './attachments.js'
+export {
+	type AttachmentRef,
+	type AttachmentRefs,
+	type AttachmentRefsOptions,
+	attachmentRefs
+} from './attachments.js'
 
 // PARTS
 
@@ -256,13 +262,15 @@ export const chatResumeSchema = z.object({
 	data: z.record(z.string(), z.unknown())
 })
 
+const threadIdSchema = z.string().min(1).max(200)
+
 /**
  * The body `createChatSession` sends by default. Extend it with the app's
  * own fields (`chatTurnBodySchema.extend({ pageContext })`) and parse with it
  * in `createChatRoute`'s `parseBody`.
  */
 export const chatTurnBodySchema = z.object({
-	threadId: z.string().min(1).max(200),
+	threadId: threadIdSchema,
 	messages: z.array(uiMessageSchema),
 	trigger: z.enum(['submit-message', 'regenerate-message']).optional(),
 	resume: chatResumeSchema.optional(),
@@ -272,8 +280,6 @@ export const chatTurnBodySchema = z.object({
 export type ChatTurnBodyInput = z.infer<typeof chatTurnBodySchema>
 
 // THREADS
-
-const threadIdSchema = z.string().min(1).max(200)
 
 /** A page of the caller's threads, for `createThreadHandlers().list`. */
 export const listThreadsInputSchema = z.object({

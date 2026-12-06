@@ -3,7 +3,6 @@ import { RequestContext } from '@mastra/core/request-context'
 import { createTool } from '@mastra/core/tools'
 import { z } from 'zod'
 
-import { CHANGE_UNREAD_SENTENCE, tallyUndo, undoTarget } from './changes.js'
 import { buildClientActionTools, clientActionToolSet } from './clientActions.js'
 import {
 	deferredTool,
@@ -11,7 +10,6 @@ import {
 	rankToolsByName
 } from './deferredTools.js'
 import {
-	type DefinedTool,
 	defineTool,
 	TOOL_ERROR_SENTENCE,
 	ToolRefusal,
@@ -51,7 +49,6 @@ describe('defineTool', () => {
 				}
 			},
 			tier: 'read',
-			meta: { permission: 'manage' },
 			maskErrors: { onError: (error) => logged.push(error) }
 		})
 
@@ -64,10 +61,6 @@ describe('defineTool', () => {
 			run(definition.tool, { budgetId: 'b-1' }, contextFor({}))
 		).rejects.toThrow(TOOL_ERROR_SENTENCE)
 		expect(String(logged[0])).toContain('relation "budgets" does not exist')
-		expect(definition.meta).toEqual({ permission: 'manage' })
-		expect(buildToolManifest([definition]).budget_rename).not.toHaveProperty(
-			'meta'
-		)
 	})
 
 	test('should hide inputs from the model and fill them from the request context', async () => {
@@ -135,32 +128,6 @@ describe('defineTool', () => {
 		// Then the input was validated by the tool the turn runs, and only there
 		expect(result).toEqual({ month: '2026-10' })
 		expect(validations).toBe(1)
-	})
-
-	test('should report an overlong list once when the schema caps it too', () => {
-		// Given a write capped both by its schema and by its definition
-		const defined = defineTool({
-			tool: {
-				id: 'budget_setMany',
-				description: 'Sets budgets.',
-				inputSchema: toolInputSchema(z.object({ ids: z.array(z.string()) }), {
-					maxArrayItems: 2
-				}),
-				execute: async () => ({ ok: true })
-			},
-			tier: 'approval',
-			maxArrayItems: 2
-		})
-
-		// When the model sends three
-		const result = defined.tool.inputSchema?.['~standard'].validate({
-			ids: ['a', 'b', 'c']
-		}) as { issues?: readonly unknown[] }
-
-		// Then the cap is reported once
-		expect(result.issues).toEqual([
-			{ message: 'At most 2 items in one change.', path: ['ids'] }
-		])
 	})
 
 	test('should wrap a tool made elsewhere, such as orpc-fn createMastraTool', async () => {
@@ -240,10 +207,7 @@ describe('defineTool', () => {
 				},
 				tier: 'approval',
 				card: 'change',
-				invalidates: ['budget'],
-				manifest: {
-					confirmFields: [{ path: 'amount', format: { kind: 'amount' } }]
-				}
+				invalidates: ['budget']
 			})
 		]
 
@@ -260,8 +224,7 @@ describe('defineTool', () => {
 				kind: 'server',
 				tier: 'approval',
 				card: 'change',
-				invalidates: ['budget'],
-				confirmFields: [{ path: 'amount', format: { kind: 'amount' } }]
+				invalidates: ['budget']
 			}
 		})
 		expect(toToolSet(definitions).toolTiers).toEqual({
@@ -275,37 +238,24 @@ describe('defineTool', () => {
 })
 
 describe('renderToolManifestSource', () => {
-	test("should name the kinds in the app's words and write what Biome writes", () => {
-		// Given tools the app calls procedures and screen actions
-		const definitions = [
-			defineTool({
-				tool: {
-					id: 'budget_set',
-					description: 'Sets a budget.',
-					inputSchema: z.object({ amount: z.number() }),
-					execute: async () => ({ ok: true })
-				},
+	test("should write an app's own manifest as Biome writes it", () => {
+		// Given a manifest the app built itself, with its own kinds and extras
+		const manifest = {
+			budget_set: {
+				kind: 'procedure',
 				tier: 'approval',
 				card: 'changePlan',
 				invalidates: ['budget', 'goals', 'transactions', 'accounts'],
-				manifest: {
-					confirmFields: [{ path: 'amount', format: { kind: 'amountKr' } }],
-					note: 'It\'s the user\'s "own" budget'
-				}
-			}),
-			defineTool({
-				tool: {
-					id: 'open-screen',
-					description: 'Opens a screen.',
-					inputSchema: z.object({ to: z.string() })
-				},
-				tier: 'read'
-			})
-		]
-		const manifest = buildToolManifest(definitions, {
-			kind: (definition) =>
-				definition.kind === 'client' ? 'screenAction' : 'procedure'
-		})
+				confirmFields: [{ path: 'amount', format: { kind: 'amountKr' } }],
+				note: 'It\'s the user\'s "own" budget'
+			},
+			'open-screen': {
+				kind: 'screenAction',
+				tier: 'read',
+				card: 'generic',
+				invalidates: []
+			}
+		}
 
 		// When its module is written with the app's type
 		const source = renderToolManifestSource(manifest, {
@@ -313,9 +263,7 @@ describe('renderToolManifestSource', () => {
 			type: { name: 'AssistantToolManifest', from: './toolManifest' }
 		})
 
-		// Then the kinds are the app's, and Biome leaves the module as it is
-		expect(manifest['budget_set']?.kind).toBe('procedure')
-		expect(manifest['open-screen']?.kind).toBe('screenAction')
+		// Then Biome leaves the module as it is
 		expect(source).toContain(
 			'export const assistantToolManifest: AssistantToolManifest = {'
 		)
@@ -324,126 +272,6 @@ describe('renderToolManifestSource', () => {
 			{ stdin: new TextEncoder().encode(source) }
 		)
 		expect(formatted.stdout.toString()).toBe(source)
-	})
-})
-
-describe('a write tool with a change', () => {
-	/** A budget whose amount a tool sets, with the record Undo needs. */
-	function budgetTool(budget: { amount: number }, guard?: () => string) {
-		const writes: number[] = []
-		const unread: unknown[] = []
-		const defined = defineTool({
-			tool: {
-				id: 'budget_set',
-				description: 'Sets the budget.',
-				inputSchema: z.object({ amount: z.number() }),
-				execute: async ({ amount }: { amount: number }) => {
-					writes.push(amount)
-					budget.amount = amount
-
-					return { saved: true }
-				}
-			},
-			tier: 'approval',
-			change: {
-				confirmFields: [{ path: 'amount', format: { kind: 'amount' } }],
-				...(guard && { guard }),
-				readBefore: async () => ({ amount: budget.amount }),
-				toResult: ({ input, before, output }) => {
-					if (input.amount === 13) throw new Error('The read back failed.')
-
-					return {
-						...output,
-						undo: { previous: before.amount, next: input.amount }
-					}
-				},
-				onUnread: (error) => unread.push(error)
-			}
-		})
-
-		return { defined, writes, unread }
-	}
-	const call = (tool: DefinedTool['tool'], amount: number) =>
-		tool.execute!({ amount }, { requestContext: new RequestContext() })
-
-	test('should return the result with its undo record, read before the write', async () => {
-		const budget = { amount: 100 }
-		const { defined } = budgetTool(budget)
-
-		expect(await call(defined.tool, 250)).toEqual({
-			saved: true,
-			undo: { previous: 100, next: 250 }
-		})
-		expect(defined.manifest).toEqual({
-			confirmFields: [{ path: 'amount', format: { kind: 'amount' } }]
-		})
-	})
-
-	test("should not write when the guard refuses, and give the model the guard's sentence", async () => {
-		const { defined, writes } = budgetTool(
-			{ amount: 100 },
-			() => 'The month is closed.'
-		)
-
-		await expect(call(defined.tool, 250)).rejects.toThrow(
-			'The month is closed.'
-		)
-		expect(writes).toEqual([])
-	})
-
-	test('should never say nothing changed once the write happened', async () => {
-		const budget = { amount: 100 }
-		const { defined, unread } = budgetTool(budget)
-
-		await expect(call(defined.tool, 13)).rejects.toThrow(CHANGE_UNREAD_SENTENCE)
-		expect(budget.amount).toBe(13)
-		expect(unread).toHaveLength(1)
-	})
-})
-
-describe('undoTarget', () => {
-	const undo = (current: number | undefined, write = async () => {}) =>
-		undoTarget({ read: async () => current, previous: 100, next: 250, write })
-
-	test('should write the previous value back only while the target holds the value the change wrote', async () => {
-		const written: number[] = []
-		const outcomes = [
-			await undo(250, async () => void written.push(100)),
-			// Undo ran before
-			await undo(100, async () => void written.push(100)),
-			// The user changed it since
-			await undo(400, async () => void written.push(100)),
-			await undo(undefined, async () => void written.push(100)),
-			await undo(250, async () => {
-				throw new Error('Refused.')
-			})
-		]
-
-		expect(outcomes).toEqual([
-			'undone',
-			'alreadyUndone',
-			'changedSince',
-			'changedSince',
-			'failed'
-		])
-		expect(written).toEqual([100])
-		expect(tallyUndo(outcomes)).toEqual({
-			undone: 1,
-			alreadyUndone: 1,
-			changedSince: 2,
-			failed: 1
-		})
-	})
-
-	test('should compare values whatever order their keys come back in', async () => {
-		expect(
-			await undoTarget({
-				read: async () => ({ b: 2, a: 1 }),
-				previous: { a: 0, b: 0 },
-				next: { a: 1, b: 2 },
-				write: async () => {}
-			})
-		).toBe('undone')
 	})
 })
 
@@ -510,14 +338,6 @@ describe('toolInputSchema', () => {
 			kind: { type: 'string', enum: ['fixed', 'variable'] },
 			amount: { type: 'number', minimum: 0, maximum: 100 }
 		})
-		expect(JSON.stringify(properties(compact)).length).toBeLessThan(
-			JSON.stringify(
-				properties(toolInputSchema(input, { stringChecks: 'full' }))
-			).length / 3
-		)
-		expect(
-			properties(toolInputSchema(input, { stringChecks: 'full' })).id
-		).toMatchObject({ format: 'uuid', pattern: expect.any(String) })
 
 		// The server still checks the format
 		expect(

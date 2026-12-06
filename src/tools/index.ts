@@ -1,24 +1,5 @@
+export { buildClientActionTools, clientActionToolSet } from './clientActions.js'
 export {
-	CHANGE_UNREAD_SENTENCE,
-	NO_UNDO,
-	type ToolChange,
-	type ToolChangeCall,
-	tallyUndo,
-	type UndoOutcome,
-	type UndoTally,
-	undoTarget
-} from './changes.js'
-export {
-	buildClientActionTools,
-	CLIENT_ACTION_DISPATCHER_TOOL,
-	type ClientToolDef,
-	clientActionToolSet,
-	clientToolDefSchema,
-	createClientActionDispatcherTool,
-	formatClientActionsSignal
-} from './clientActions.js'
-export {
-	createDeferredToolSupport,
 	type DeferredToolEntry,
 	type DeferredToolRanking,
 	deferredTool,
@@ -36,8 +17,7 @@ export {
 	type ToolName,
 	type ToolTier,
 	toToolName,
-	toToolSet,
-	truncateModelOutput
+	toToolSet
 } from './defineTool.js'
 export {
 	DRY_RUN_KEY,
@@ -49,7 +29,6 @@ export {
 } from './dryRun.js'
 export {
 	buildToolManifest,
-	defineToolManifest,
 	renderToolManifestSource,
 	type ToolManifest,
 	type ToolManifestEntry
@@ -57,12 +36,8 @@ export {
 export { type JsonProjection, toJsonProjection } from './projection.js'
 export {
 	coerceDateStrings,
-	compactJsonSchema,
-	compactTool,
-	compactToolInputSchema,
 	jsonSchemaInput,
 	type ToolInputSchema,
 	type ToolInputSchemaOptions,
-	toolInputSchema,
-	withHiddenInputs
+	toolInputSchema
 } from './toolInputSchema.js'

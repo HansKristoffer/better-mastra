@@ -11,11 +11,6 @@ import type { RequestContext } from '@mastra/core/request-context'
 import { createTool, type Tool } from '@mastra/core/tools'
 import { omit, stableStringify } from 'hanzio'
 
-import {
-	CHANGE_UNREAD_SENTENCE,
-	type ToolChange,
-	type ToolChangeCall
-} from './changes.js'
 import { dryRunResult, isDryRun, isDryRunResult } from './dryRun.js'
 import { compactToolInputSchema, withHiddenInputs } from './toolInputSchema.js'
 
@@ -70,8 +65,7 @@ export interface ToolErrorMasking {
 
 export interface ToolDefinition<
 	TTier extends ToolTier = ToolTier,
-	TCard extends string = string,
-	TMeta = undefined
+	TCard extends string = string
 > {
 	/** The tool, or `createTool`'s options for it. */
 	readonly tool: AnyTool | CreateToolOptions
@@ -88,51 +82,25 @@ export interface ToolDefinition<
 	readonly hiddenInputs?: Readonly<
 		Record<string, (requestContext: RequestContext) => unknown>
 	>
-	/** Caps every list in a write's input, so one change stays one Undo. */
-	readonly maxArrayItems?: number
 	/** The compact text the model reads instead of the full result; the client still gets the result. */
 	readonly toModelOutput?: (output: never) => unknown
-	/**
-	 * Caps the serialized size of the output sent to the model (in characters)
-	 * while keeping the full structured output intact for UI cards. Oversized
-	 * payloads are truncated with a note asking the model to narrow its query.
-	 */
-	readonly maxModelOutputChars?: number
 	/**
 	 * For `tier: 'read'` tools: memoizes identical calls within the same turn's
 	 * `requestContext` so repeated lookups avoid duplicate DB/API round trips.
 	 * Automatically invalidated if any non-read tool runs in the same turn.
 	 */
 	readonly memoizePerTurn?: boolean
-	/** JSON-only extras for the client manifest, such as how a confirm card shows the input. */
-	readonly manifest?: Readonly<Record<string, unknown>>
-	/**
-	 * A write's change: its confirm fields, the guard and the read before the
-	 * write, and the result with its undo record, which replaces what
-	 * `execute` returns. A refusal of the guard reaches the model as it is.
-	 */
-	// biome-ignore lint/suspicious/noExplicitAny: each tool types its own change; the definition only runs it.
-	readonly change?: ToolChange<any, any, any, any>
-	/** The server's own data about the tool (a gate, a permission); never reaches the manifest. */
-	readonly meta?: TMeta
 	/**
 	 * Hides what the tool's errors say from the model, the stored thread and
 	 * the client: a `ToolRefusal`'s message and an abort pass through, any
 	 * other error becomes one fixed sentence. `true` uses the defaults.
 	 */
 	readonly maskErrors?: boolean | ToolErrorMasking
-	/**
-	 * How string format checks are sent in the tool's JSON schema. Defaults to
-	 * `'compact'`, stripping verbose Zod/oRPC format regexes while keeping
-	 * runtime validation untouched. Pass `'full'` to keep the original schema.
-	 */
-	readonly stringChecks?: 'compact' | 'full'
 }
 
 export interface DefinedTool<
 	TTier extends ToolTier = ToolTier,
-	TCard extends string = string,
-	TMeta = unknown
+	TCard extends string = string
 > {
 	/** The name the model, the stream and the manifest know the tool by. */
 	readonly name: string
@@ -141,34 +109,10 @@ export interface DefinedTool<
 	readonly tier: TTier
 	readonly card: TCard | 'generic'
 	readonly invalidates: readonly string[]
-	readonly manifest: Readonly<Record<string, unknown>>
-	readonly meta: TMeta
 }
 
 /** Per-turn read-tool result cache scoped to a requestContext; auto-invalidated on any write tool call. */
 const turnReadCache = new WeakMap<object, Map<string, Promise<unknown>>>()
-
-/**
- * Truncates an oversized tool output for the model to `maxChars` characters,
- * returning `{ type: 'text', value }` when clipped or `undefined` when it
- * already fits.
- */
-export function truncateModelOutput(
-	output: unknown,
-	maxChars: number
-): { readonly type: 'text'; readonly value: string } | undefined {
-	if (maxChars <= 0) return undefined
-	const text =
-		typeof output === 'string'
-			? output
-			: (JSON.stringify(output) ?? String(output))
-	if (text.length <= maxChars) return undefined
-	const omitted = text.length - maxChars
-	return {
-		type: 'text',
-		value: `${text.slice(0, maxChars)}\n\n[Truncated ${omitted} chars. Narrow your query or request specific fields/pages.]`
-	}
-}
 
 /**
  * Declares one tool. Tier `approval` asks for approval before `execute`
@@ -177,11 +121,8 @@ export function truncateModelOutput(
  */
 export function defineTool<
 	const TTier extends ToolTier,
-	const TCard extends string = 'generic',
-	TMeta = undefined
->(
-	definition: ToolDefinition<TTier, TCard, TMeta>
-): DefinedTool<TTier, TCard, TMeta> {
+	const TCard extends string = 'generic'
+>(definition: ToolDefinition<TTier, TCard>): DefinedTool<TTier, TCard> {
 	const base = isTool(definition.tool)
 		? definition.tool
 		: createTool(definition.tool)
@@ -196,14 +137,12 @@ export function defineTool<
 			? definition.tool.execute
 			: base.execute
 	const toModelOutput = definition.toModelOutput
-	const maxModelOutputChars = definition.maxModelOutputChars
 	// Only a read is safe to run in an eval's dry run.
 	const honoursDryRun = definition.tier !== 'read'
 	const memoizesReads =
 		definition.tier === 'read' && definition.memoizePerTurn === true
 	const masking =
 		definition.maskErrors === true ? {} : definition.maskErrors || undefined
-	const { change } = definition
 	const run = (
 		input: unknown,
 		context: { requestContext?: RequestContext }
@@ -239,31 +178,15 @@ export function defineTool<
 			return pending
 		}
 
-		return change
-			? makeChange(change, base.id, execute, {
-					input: filled,
-					requestContext
-				})
-			: execute()
+		return execute()
 	}
 
-	const inputSchemaWithHidden =
-		base.inputSchema &&
-		(hiddenNames.length > 0 || definition.maxArrayItems !== undefined)
-			? withHiddenInputs(base.inputSchema, hiddenNames, {
-					maxArrayItems: definition.maxArrayItems
-				})
-			: base.inputSchema
+	const compactInputSchema =
+		base.inputSchema && compactToolInputSchema(base.inputSchema)
 	const nextInputSchema =
-		inputSchemaWithHidden &&
-		definition.stringChecks !== 'full' &&
-		'~standard' in inputSchemaWithHidden
-			? compactToolInputSchema(inputSchemaWithHidden)
-			: inputSchemaWithHidden
-
-	const hasModelOutputHook =
-		toModelOutput !== undefined ||
-		(maxModelOutputChars !== undefined && maxModelOutputChars > 0)
+		compactInputSchema && hiddenNames.length > 0
+			? withHiddenInputs(compactInputSchema, hiddenNames)
+			: compactInputSchema
 
 	const tool = createTool({
 		...(base as CreateToolOptions),
@@ -287,34 +210,14 @@ export function defineTool<
 					}
 				: run
 		}),
-		...(hasModelOutputHook && {
+		...(toModelOutput && {
 			toModelOutput: (output: unknown) => {
 				if (isDryRunResult(output)) {
 					return { type: 'text', value: JSON.stringify(output) }
 				}
 
-				const raw = toModelOutput ? toModelOutput(output as never) : output
-				if (maxModelOutputChars !== undefined && maxModelOutputChars > 0) {
-					const payload =
-						typeof raw === 'object' &&
-						raw !== null &&
-						'type' in raw &&
-						(raw as { type?: unknown }).type === 'text' &&
-						'value' in raw &&
-						typeof (raw as { value?: unknown }).value === 'string'
-							? (raw as { value: string }).value
-							: raw
-					const clipped = truncateModelOutput(payload, maxModelOutputChars)
-					if (clipped) return clipped
-				}
-
-				if (toModelOutput) {
-					return typeof raw === 'string' ? { type: 'text', value: raw } : raw
-				}
-
-				return typeof raw === 'string'
-					? { type: 'text', value: raw }
-					: { type: 'json', value: raw }
+				const text = toModelOutput(output as never)
+				return typeof text === 'string' ? { type: 'text', value: text } : text
 			}
 		})
 	} as CreateToolOptions) as AnyTool
@@ -325,41 +228,7 @@ export function defineTool<
 		kind: baseExecute ? 'server' : 'client',
 		tier: definition.tier,
 		card: definition.card ?? 'generic',
-		invalidates: definition.invalidates ?? [],
-		manifest: {
-			...(change?.confirmFields && { confirmFields: change.confirmFields }),
-			...definition.manifest
-		},
-		meta: definition.meta as TMeta
-	}
-}
-
-/**
- * One write: the guard, the read before, the write, then the result with its
- * undo record. Once the write has happened, a failure must not tell the
- * model that nothing changed.
- */
-async function makeChange(
-	change: ToolChange,
-	tool: string,
-	execute: () => unknown,
-	call: ToolChangeCall
-): Promise<unknown> {
-	const refusal = await change.guard?.(call)
-
-	if (refusal !== undefined) throw new ToolRefusal(refusal)
-
-	const before = await change.readBefore(call)
-	const output = await execute()
-
-	try {
-		return await change.toResult({ ...call, before, output })
-	} catch (error) {
-		change.onUnread?.(error, { tool })
-
-		throw new ToolRefusal(change.unreadSentence ?? CHANGE_UNREAD_SENTENCE, {
-			cause: error
-		})
+		invalidates: definition.invalidates ?? []
 	}
 }
 

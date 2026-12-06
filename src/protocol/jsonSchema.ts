@@ -1,9 +1,10 @@
 /**
- * Pure JSON Schema compaction shared by server tools (`better-mastra/tools`)
- * and client actions (`better-mastra/client`) without pulling in Mastra.
+ * JSON Schema as the model reads it, shared by server tools, client actions
+ * and the MCP relay. Imports only hanzio, so `better-mastra/mcp-relay` loads
+ * it without zod; the zod conversion is in `modelJsonSchema.ts`.
  */
 
-import { isRecord } from 'hanzio'
+import { isRecord, omit } from 'hanzio'
 
 export type JsonSchemaObject = Record<string, unknown>
 
@@ -30,20 +31,12 @@ export const NAMED_FORMATS: readonly string[] = [
 ]
 
 /**
- * Strips `$schema` and, unless `stringChecks` is `'full'`, removes verbose
- * `pattern` regexes for named string formats and non-date `format` names
- * across the entire schema tree.
+ * Strips `$schema`, and the `pattern` of every named string format and the
+ * `format` name itself unless it is a date or time, across the schema tree.
  */
 export function compactJsonSchema(
-	schema: Readonly<JsonSchemaObject>,
-	options: { readonly stringChecks?: 'compact' | 'full' | undefined } = {}
+	node: Readonly<JsonSchemaObject>
 ): JsonSchemaObject {
-	const { $schema: _, ...withoutMeta } = schema
-	if (options.stringChecks === 'full') return withoutMeta
-	return compactSchemaNode(withoutMeta)
-}
-
-function compactSchemaNode(node: Readonly<JsonSchemaObject>): JsonSchemaObject {
 	const next: JsonSchemaObject = {}
 
 	for (const [key, value] of Object.entries(node)) {
@@ -60,7 +53,7 @@ function compactSchemaNode(node: Readonly<JsonSchemaObject>): JsonSchemaObject {
 			const mapped: JsonSchemaObject = {}
 			for (const [propKey, propVal] of Object.entries(value)) {
 				mapped[propKey] = isRecord(propVal)
-					? compactSchemaNode(propVal)
+					? compactJsonSchema(propVal)
 					: propVal
 			}
 			next[key] = mapped
@@ -75,7 +68,7 @@ function compactSchemaNode(node: Readonly<JsonSchemaObject>): JsonSchemaObject {
 			Array.isArray(value)
 		) {
 			next[key] = value.map((item) =>
-				isRecord(item) ? compactSchemaNode(item) : item
+				isRecord(item) ? compactJsonSchema(item) : item
 			)
 			continue
 		}
@@ -89,7 +82,7 @@ function compactSchemaNode(node: Readonly<JsonSchemaObject>): JsonSchemaObject {
 				key === 'else') &&
 			isRecord(value)
 		) {
-			next[key] = compactSchemaNode(value)
+			next[key] = compactJsonSchema(value)
 			continue
 		}
 
@@ -102,4 +95,23 @@ function compactSchemaNode(node: Readonly<JsonSchemaObject>): JsonSchemaObject {
 	}
 
 	return next
+}
+
+/** The schema without the named properties, in `properties` and in `required`; `required` is left out once empty. */
+export function withoutProperties<T extends Readonly<JsonSchemaObject>>(
+	schema: T,
+	names: readonly string[]
+): T {
+	if (names.length === 0 || !isRecord(schema.properties)) return schema
+
+	const { required, ...rest } = schema
+	const visibleRequired = Array.isArray(required)
+		? required.filter((name) => !names.includes(name))
+		: []
+
+	return {
+		...rest,
+		properties: omit(schema.properties, names),
+		...(visibleRequired.length > 0 && { required: visibleRequired })
+	} as unknown as T
 }

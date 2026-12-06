@@ -376,7 +376,10 @@ describe('mcp-relay', () => {
 			(input) => input.imports.filter((i) => i.external).map((i) => i.path)
 		)
 
-		expect([...new Set(external)]).toEqual(['@modelcontextprotocol/client'])
+		expect([...new Set(external)].sort()).toEqual([
+			'@modelcontextprotocol/client',
+			'hanzio'
+		])
 	})
 
 	test('tools/call skips host tools/list and ignores unrelated hanging relays when prefixes distinguish ownership', async () => {

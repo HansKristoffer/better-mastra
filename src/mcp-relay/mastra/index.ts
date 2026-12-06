@@ -55,17 +55,18 @@ export type RelayToolsOptions<Caller> = {
 	) => unknown
 }
 
-/** The tools built for each discovered list, per relay and options object: each tool's `execute` calls its one relay. */
-const builtFor = new WeakMap<
-	object,
-	WeakMap<object, WeakMap<Tool[], DefinedTool[]>>
->()
+/**
+ * The tools built per options object and discovered list. A relay hands out
+ * a new list per discovery, so a list belongs to one relay, whose tools'
+ * `execute` calls it.
+ */
+const builtFor = new WeakMap<object, WeakMap<Tool[], DefinedTool[]>>()
 
 /**
  * The relay's tools as agent tools, each under its relayed name with the
  * remote's description and input schema (the remote checks its own input)
  * and the hidden inputs already left out. A call goes to the remote as
- * `caller`. Built once per relay, per list it hands out and per `options`
+ * `caller`. Built once per list the relay hands out and per `options`
  * object, so define the options once, not per turn.
  */
 export async function relayTools<Caller>(
@@ -73,15 +74,10 @@ export async function relayTools<Caller>(
 	options: RelayToolsOptions<Caller>
 ): Promise<DefinedTool[]> {
 	const tools = await relay.tools()
-	let byOptions = builtFor.get(relay)
-	if (!byOptions) {
-		byOptions = new WeakMap()
-		builtFor.set(relay, byOptions)
-	}
-	let byList = byOptions.get(options)
+	let byList = builtFor.get(options)
 	if (!byList) {
 		byList = new WeakMap()
-		byOptions.set(options, byList)
+		builtFor.set(options, byList)
 	}
 	const cached = byList.get(tools)
 	if (cached) return cached
