@@ -7,7 +7,7 @@
  */
 
 import { createTool } from '@mastra/core/tools'
-import type { JSONSchema7 } from 'json-schema'
+import type { JSONSchema7 } from 'ai'
 
 import type { ClientToolDef } from '../protocol/index.js'
 import { compactJsonSchema } from '../protocol/jsonSchema.js'
