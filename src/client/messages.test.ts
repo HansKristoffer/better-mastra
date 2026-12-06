@@ -5,15 +5,15 @@ import {
 	findStrandedToolCalls,
 	isShowingProgress,
 	isToolResultPart,
-	isUserFacingPart,
 	mergeThreadMessages,
 	readReplySuggestions,
 	readStopReason,
 	selectRequestMessages,
-	type ToolPart,
 	toMessageBlocks,
 	toolPartStatus
 } from './messages'
+import { isUserFacingPart } from '../protocol/index.js'
+import type { ToolPart } from './parts'
 import {
 	expiredChanges,
 	isApprovalStepAnswered,

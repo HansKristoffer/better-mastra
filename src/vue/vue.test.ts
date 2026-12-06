@@ -5,37 +5,21 @@ import {
 	isToolUIPart,
 	type UIMessageChunk
 } from 'ai'
-import {
-	computed,
-	createSSRApp,
-	effectScope,
-	h,
-	nextTick,
-	ref,
-	shallowRef,
-	watch
-} from 'vue'
-import { renderToString } from 'vue/server-renderer'
-import { z } from 'zod'
+import { computed, effectScope, nextTick, ref, shallowRef, watch } from 'vue'
 
 import {
-	createCardRegistry,
 	createChatSession,
 	createChatSessions,
 	createScreenContextStack,
 	type ChatTurnState,
-	type RestoredDraft,
-	type ToolPart
+	type RestoredDraft
 } from '../client/index.js'
 import {
-	ToolParts,
-	type ToolPartsProps,
 	useChatComposer,
 	useAttachmentDraft,
 	useChatSession,
 	useChatThread,
-	useScreenContext,
-	useWordReveal
+	useScreenContext
 } from './index.js'
 
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -520,211 +504,17 @@ describe('useChatComposer', () => {
 })
 
 describe('useScreenContext', () => {
-	test('registers while its scope lives and while enabled', async () => {
+	test('registers while its scope lives', () => {
 		const stack = createScreenContextStack<string>()
-		const open = ref(true)
 		const scope = effectScope()
 
-		scope.run(() =>
-			useScreenContext(stack, { read: () => 'Kurv' }, { enabled: open })
-		)
+		scope.run(() => useScreenContext(stack, { read: () => 'Kurv' }))
 
 		expect(stack.read()).toBe('Kurv')
 
-		open.value = false
-		await nextTick()
-
-		expect(stack.read()).toBeUndefined()
-
-		open.value = true
-		await nextTick()
 		scope.stop()
 
 		expect(stack.read()).toBeUndefined()
-	})
-})
-
-describe('useWordReveal', () => {
-	test('reveals whole words while streaming and everything once it ends', async () => {
-		const text = ref('Dit budget er')
-		const streaming = ref(true)
-		const scope = effectScope()
-		const shown = scope.run(() => useWordReveal(text, streaming))!
-
-		expect(shown.value).toBe('')
-
-		await wait(50)
-
-		expect(shown.value).toBe('Dit')
-
-		text.value = 'Dit budget er fint'
-		streaming.value = false
-		await nextTick()
-
-		expect(shown.value).toBe('Dit budget er fint')
-		scope.stop()
-	})
-})
-
-describe('ToolParts', () => {
-	test('draws each card with its component and folds runs of steps', async () => {
-		const registry = createCardRegistry({
-			schemas: { goals: z.object({ count: z.number() }) },
-			toolCard: (toolName) => (toolName === 'listGoals' ? 'goals' : undefined)
-		})
-		const part = (toolName: string, toolCallId: string, output: unknown) =>
-			({
-				type: 'dynamic-tool',
-				toolName,
-				toolCallId,
-				state: 'output-available',
-				input: {},
-				output
-			}) as ToolPart
-		const app = createSSRApp(() =>
-			h(ToolParts, {
-				parts: [
-					part('search', 's1', {}),
-					part('lookup', 's2', {}),
-					part('listGoals', 'g1', { count: 2 })
-				],
-				registry,
-				cards: {
-					goals: (props: { card: { data: { count: number } } }) =>
-						h('b', props.card.data.count),
-					generic: (props: { card: { toolName: string } }) =>
-						h('i', props.card.toolName)
-				},
-				steps: (
-					_props: unknown,
-					{ slots }: { slots: { default?: () => unknown } }
-				) => h('ul', slots.default?.() as never)
-			})
-		)
-
-		expect((await renderToString(app)).replace(/<!--.*?-->/g, '')).toBe(
-			'<ul><i>search</i><i>lookup</i></ul><b>2</b>'
-		)
-	})
-
-	test('tells each run of steps whether it is working and how many failed', async () => {
-		const registry = createCardRegistry({
-			schemas: {},
-			toolCard: () => undefined
-		})
-		const part = (toolCallId: string, state: string) =>
-			({
-				type: 'dynamic-tool',
-				toolName: 'search',
-				toolCallId,
-				state,
-				input: {},
-				...(state === 'output-error' ? { errorText: 'x' } : {})
-			}) as ToolPart
-		const render = async (busy: boolean) =>
-			(
-				await renderToString(
-					createSSRApp(() =>
-						h(ToolParts, {
-							parts: [
-								part('s1', 'output-error'),
-								part('s2', 'input-available')
-							],
-							registry,
-							busy,
-							cards: { generic: () => null },
-							steps: (props: { working: boolean; failed: number }) =>
-								h('p', `${props.working}:${props.failed}`)
-						})
-					)
-				)
-			).replace(/<!--.*?-->/g, '')
-
-		expect(await render(true)).toBe('<p>true:1</p>')
-		expect(await render(false)).toBe('<p>false:2</p>')
-	})
-
-	test('reads change marks and an older answer the way toolPartStatus does', async () => {
-		const registry = createCardRegistry({
-			schemas: {},
-			toolCard: () => undefined
-		})
-		const part = (toolCallId: string, state: string) =>
-			({
-				type: 'dynamic-tool',
-				toolName: 'search',
-				toolCallId,
-				state,
-				input: {}
-			}) as ToolPart
-		const render = async (
-			props: Partial<ToolPartsProps<Record<never, never>>>
-		) =>
-			(
-				await renderToString(
-					createSSRApp(() =>
-						h(ToolParts, {
-							parts: [
-								part('s1', 'approval-requested'),
-								part('s2', 'input-available')
-							],
-							registry,
-							cards: { generic: () => null },
-							steps: (stepProps: { working: boolean; failed: number }) =>
-								h('p', `${stepProps.working}:${stepProps.failed}`),
-							...props
-						})
-					)
-				)
-			).replace(/<!--.*?-->/g, '')
-
-		expect(await render({ busy: true })).toBe('<p>true:0</p>')
-		expect(
-			await render({ busy: true, changeMarks: new Map([['s1', 'expired']]) })
-		).toBe('<p>true:1</p>')
-		expect(
-			await render({ busy: true, messageId: 'a1', latestAssistantId: 'a2' })
-		).toBe('<p>false:1</p>')
-		expect(
-			await render({ busy: true, messageId: 'a2', latestAssistantId: 'a2' })
-		).toBe('<p>true:0</p>')
-	})
-
-	test("takes an app's own fold that leaves out working and failed", async () => {
-		const part = {
-			type: 'dynamic-tool',
-			toolName: 'search',
-			toolCallId: 's1',
-			state: 'output-available',
-			input: {},
-			output: {}
-		} as ToolPart
-		const registry = {
-			fold: (parts: readonly ToolPart[]) => [
-				{
-					kind: 'steps' as const,
-					key: 's1',
-					cards: parts.map((each) => ({
-						kind: 'generic' as const,
-						toolName: 'search',
-						part: each
-					}))
-				}
-			]
-		}
-		const html = await renderToString(
-			createSSRApp(() =>
-				h(ToolParts, {
-					parts: [part],
-					registry,
-					cards: { generic: () => null },
-					steps: (props: { working: boolean; failed: number }) =>
-						h('p', `${props.working}:${props.failed}`)
-				})
-			)
-		)
-
-		expect(html.replace(/<!--.*?-->/g, '')).toBe('<p>false:0</p>')
 	})
 })
 

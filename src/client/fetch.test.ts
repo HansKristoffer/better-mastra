@@ -57,17 +57,15 @@ describe('createChatFetch', () => {
 		expect(fetch).toHaveBeenCalledTimes(1)
 	})
 
-	test('retries a draining server once and reports any other response that is not OK', async () => {
+	test('retries a draining server, then passes any other response that is not OK on', async () => {
 		const responses = [
 			Response.json({ status: 'draining' }, { status: 503 }),
 			Response.json({ error: 'unauthenticated' }, { status: 401 })
 		]
-		const onErrorResponse = mock(() => {})
 		const onUnauthorized = mock(() => {})
 		const chatFetch = createChatFetch({
 			fetch: async () => responses.shift() as Response,
 			delay,
-			onErrorResponse,
 			onUnauthorized
 		})
 
@@ -75,10 +73,6 @@ describe('createChatFetch', () => {
 
 		expect(response.status).toBe(401)
 		expect(await response.json()).toEqual({ error: 'unauthenticated' })
-		expect(onErrorResponse).toHaveBeenCalledWith({
-			status: 401,
-			body: { error: 'unauthenticated' }
-		})
 		expect(onUnauthorized).toHaveBeenCalledTimes(1)
 	})
 

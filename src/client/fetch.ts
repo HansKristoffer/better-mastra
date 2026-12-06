@@ -29,16 +29,6 @@ export interface ChatFetchOptions {
 	/** Headers every request carries, read per request: a session cookie, an origin. */
 	readonly headers?: () =>
 		HeadersInit | undefined | Promise<HeadersInit | undefined>
-	readonly retry?: {
-		/** Wait before retrying a request the network dropped before any response. */
-		readonly connect?: number | false
-		/** Wait before retrying a request a draining server turned away (`503 { status: 'draining' }`). */
-		readonly draining?: number | false
-		/** Maximum retries on `503 { status: 'draining' }`. Default 2. */
-		readonly drainingRetries?: number
-	}
-	/** Hears of every response that is not OK, after the retries. */
-	readonly onErrorResponse?: (response: ChatErrorResponse) => void
 	/** The session is gone: sign the user out. */
 	readonly onUnauthorized?: () => void
 	/** Waits before a retry. */
@@ -54,10 +44,12 @@ export type HeadersInit = ConstructorParameters<typeof Headers>[0]
 // CONSTANTS
 
 /** Wait before retrying a request that never reached the server. */
-export const CHAT_CONNECT_RETRY_DELAY_MS = 300
+const CONNECT_RETRY_DELAY_MS = 300
 
-/** Wait before retrying a request a draining server turned away: its `Retry-After` is one second. */
-export const CHAT_DRAINING_RETRY_DELAY_MS = 1_000
+/** Wait before retrying a request a draining server turned away (`503 { status: 'draining' }`) without a `Retry-After`. */
+const DRAINING_RETRY_DELAY_MS = 1_000
+
+const MAX_DRAINING_RETRIES = 2
 
 /** Errors that happen before the server can receive the request (safe to retry on POST). */
 const PRE_RECEIPT_NETWORK_ERROR_WORDS = [
@@ -106,7 +98,6 @@ export class ChatConnectionLostError extends TypeError {
 export function createChatFetch(options: ChatFetchOptions = {}): ChatFetch {
 	const baseFetch: ChatFetch =
 		options.fetch ?? ((input, init) => globalThis.fetch(input, init))
-	const hasCustomDelay = options.delay !== undefined
 	const wait = async (ms: number, signal: SignalLike): Promise<void> => {
 		if (options.delay) {
 			await options.delay(ms)
@@ -125,9 +116,6 @@ export function createChatFetch(options: ChatFetchOptions = {}): ChatFetch {
 			throwIfAborted(signal)
 		}
 	}
-	const connectDelay = options.retry?.connect ?? CHAT_CONNECT_RETRY_DELAY_MS
-	const drainingDelay = options.retry?.draining ?? CHAT_DRAINING_RETRY_DELAY_MS
-	const maxDrainingRetries = options.retry?.drainingRetries ?? 2
 
 	const send = async (
 		input: string | URL | Request,
@@ -150,13 +138,12 @@ export function createChatFetch(options: ChatFetchOptions = {}): ChatFetch {
 
 			const canRetryConnect =
 				connectRetries === 0 &&
-				connectDelay !== false &&
 				(isIdempotent
 					? isTransientNetworkError(error)
 					: isPreReceiptNetworkError(error))
 
 			if (canRetryConnect) {
-				await wait(connectDelay, init?.signal)
+				await wait(CONNECT_RETRY_DELAY_MS, init?.signal)
 
 				return send(input, init, connectRetries + 1, drainingRetries)
 			}
@@ -170,20 +157,20 @@ export function createChatFetch(options: ChatFetchOptions = {}): ChatFetch {
 
 		const text = await readText(response)
 		const parsed = safeJsonParse(text)
-		const body = parsed.ok ? parsed.data : undefined
+		const body: unknown = parsed.ok ? parsed.data : undefined
 
 		if (
-			drainingRetries < maxDrainingRetries &&
-			drainingDelay !== false &&
+			drainingRetries < MAX_DRAINING_RETRIES &&
 			isDraining(response.status, body)
 		) {
-			const retryAfter = parseRetryAfterMs(response.headers.get('retry-after'))
-			const baseMs = retryAfter ?? drainingDelay
-			// Spread deploy reconnects across a +/-25% jitter window to prevent thundering herds.
-			const jitteredMs = hasCustomDelay
-				? baseMs
-				: Math.round(baseMs * (0.75 + Math.random() * 0.5))
-			await wait(jitteredMs, init?.signal)
+			const baseMs =
+				parseRetryAfterMs(response.headers.get('retry-after')) ??
+				DRAINING_RETRY_DELAY_MS
+			// Spread deploy reconnects across a ±25% window so clients don't all return at once.
+			await wait(
+				Math.round(baseMs * (0.75 + Math.random() * 0.5)),
+				init?.signal
+			)
 
 			return send(input, init, connectRetries, drainingRetries + 1)
 		}
@@ -191,8 +178,6 @@ export function createChatFetch(options: ChatFetchOptions = {}): ChatFetch {
 		if (response.status === 401) {
 			options.onUnauthorized?.()
 		}
-
-		options.onErrorResponse?.({ status: response.status, body })
 
 		// The body is read; the AI SDK reads it again from this copy.
 		return new Response(text, {

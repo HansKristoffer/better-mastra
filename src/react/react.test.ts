@@ -8,17 +8,13 @@ import {
 } from 'ai'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { z } from 'zod'
 
 import {
-	createCardRegistry,
 	createChatSession,
 	createScreenContextStack,
 	type ChatTurnState,
-	type RestoredDraft,
-	type ToolPart
+	type RestoredDraft
 } from '../client/index.js'
-import type { ToolPartsProps } from './index.js'
 
 // happy-dom brings its own streams; the AI SDK pipes Bun's.
 const native = {
@@ -37,7 +33,6 @@ Object.assign(globalThis, native)
 
 const { act, renderHook } = await import('@testing-library/react')
 const {
-	ToolParts,
 	useChatComposer,
 	useAttachmentDraft,
 	useChatSession,
@@ -455,152 +450,6 @@ describe('useWordReveal', () => {
 		rerender({ text: 'Dit budget er fint', streaming: false })
 
 		expect(result.current).toBe('Dit budget er fint')
-	})
-})
-
-describe('ToolParts', () => {
-	test('draws each card with its component and folds runs of steps', () => {
-		const registry = createCardRegistry({
-			schemas: { goals: z.object({ count: z.number() }) },
-			toolCard: (toolName) => (toolName === 'listGoals' ? 'goals' : undefined)
-		})
-		const part = (toolName: string, toolCallId: string, output: unknown) =>
-			({
-				type: 'dynamic-tool',
-				toolName,
-				toolCallId,
-				state: 'output-available',
-				input: {},
-				output
-			}) as ToolPart
-		const html = renderToStaticMarkup(
-			createElement(ToolParts<{ goals: z.ZodObject<{ count: z.ZodNumber }> }>, {
-				parts: [
-					part('search', 's1', {}),
-					part('lookup', 's2', {}),
-					part('listGoals', 'g1', { count: 2 })
-				],
-				registry,
-				cards: {
-					goals: ({ card }) =>
-						createElement(
-							'b',
-							null,
-							card.state === 'done' ? card.data.count : '…'
-						),
-					generic: ({ card }) => createElement('i', null, card.toolName)
-				},
-				Steps: ({ children }) => createElement('ul', null, children)
-			})
-		)
-
-		expect(html).toBe('<ul><i>search</i><i>lookup</i></ul><b>2</b>')
-	})
-
-	test('tells each run of steps whether it is working and how many failed', () => {
-		const registry = createCardRegistry({
-			schemas: {},
-			toolCard: () => undefined
-		})
-		const part = (toolCallId: string, state: string) =>
-			({
-				type: 'dynamic-tool',
-				toolName: 'search',
-				toolCallId,
-				state,
-				input: {},
-				...(state === 'output-error' ? { errorText: 'x' } : {})
-			}) as ToolPart
-		const render = (busy: boolean) =>
-			renderToStaticMarkup(
-				createElement(ToolParts<Record<never, never>>, {
-					parts: [part('s1', 'output-error'), part('s2', 'input-available')],
-					registry,
-					busy,
-					cards: { generic: () => null },
-					Steps: ({ working, failed }) =>
-						createElement('p', null, `${working}:${failed}`)
-				})
-			)
-
-		expect(render(true)).toBe('<p>true:1</p>')
-		expect(render(false)).toBe('<p>false:2</p>')
-	})
-
-	test('reads change marks and an older answer the way toolPartStatus does', () => {
-		const registry = createCardRegistry({
-			schemas: {},
-			toolCard: () => undefined
-		})
-		const part = (toolCallId: string, state: string) =>
-			({
-				type: 'dynamic-tool',
-				toolName: 'search',
-				toolCallId,
-				state,
-				input: {}
-			}) as ToolPart
-		const render = (props: Partial<ToolPartsProps<Record<never, never>>>) =>
-			renderToStaticMarkup(
-				createElement(ToolParts<Record<never, never>>, {
-					parts: [
-						part('s1', 'approval-requested'),
-						part('s2', 'input-available')
-					],
-					registry,
-					cards: { generic: () => null },
-					Steps: ({ working, failed }) =>
-						createElement('p', null, `${working}:${failed}`),
-					...props
-				})
-			)
-
-		expect(render({ busy: true })).toBe('<p>true:0</p>')
-		expect(
-			render({ busy: true, changeMarks: new Map([['s1', 'expired']]) })
-		).toBe('<p>true:1</p>')
-		expect(
-			render({ busy: true, messageId: 'a1', latestAssistantId: 'a2' })
-		).toBe('<p>false:1</p>')
-		expect(
-			render({ busy: true, messageId: 'a2', latestAssistantId: 'a2' })
-		).toBe('<p>true:0</p>')
-	})
-
-	test("takes an app's own fold that leaves out working and failed", () => {
-		const part = {
-			type: 'dynamic-tool',
-			toolName: 'search',
-			toolCallId: 's1',
-			state: 'output-available',
-			input: {},
-			output: {}
-		} as ToolPart
-		const registry = {
-			fold: (parts: readonly ToolPart[]) => [
-				{
-					kind: 'steps' as const,
-					key: 's1',
-					cards: parts.map((each) => ({
-						kind: 'generic' as const,
-						toolName: 'search',
-						part: each
-					}))
-				}
-			]
-		}
-
-		expect(
-			renderToStaticMarkup(
-				createElement(ToolParts<Record<never, never>>, {
-					parts: [part],
-					registry,
-					cards: { generic: () => null },
-					Steps: ({ working, failed }) =>
-						createElement('p', null, `${working}:${failed}`)
-				})
-			)
-		).toBe('<p>false:0</p>')
 	})
 })
 

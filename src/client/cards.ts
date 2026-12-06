@@ -10,10 +10,11 @@ import { getToolName } from 'ai'
 import type { z } from 'zod'
 
 import {
-	type ToolPart,
+	isTurnMessage,
 	type ToolPartStatusOptions,
 	toolPartStatus
 } from './messages.js'
+import type { ToolPart } from './parts.js'
 
 // TYPES
 
@@ -247,12 +248,7 @@ export function foldToolParts(
 		busy: options.busy ?? true,
 		waiting: options.waiting ?? false
 	}
-	// The turn's `busy` speaks for the newest answer only.
-	const busy =
-		options.busy === true &&
-		(options.messageId === undefined ||
-			options.latestAssistantId === undefined ||
-			options.messageId === options.latestAssistantId)
+	const busy = options.busy === true && isTurnMessage(options)
 
 	for (const part of parts) {
 		const previous = folded.at(-1)

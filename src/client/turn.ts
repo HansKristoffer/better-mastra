@@ -8,7 +8,7 @@
  */
 
 import type { FileUIPart } from 'ai'
-import { typedSwitch, typedSwitchGroup } from 'hanzio'
+import { isOneOf, typedSwitch, typedSwitchGroup } from 'hanzio'
 
 import type { PendingChange } from './pending.js'
 
@@ -151,7 +151,8 @@ export type ChatTurnEffect =
 			readonly text: string
 			readonly files?: readonly FileUIPart[]
 	  }
-	| { readonly kind: 'request' }
+	/** `startOver` writes the answer again from the user's message rather than going on with the one on screen. */
+	| { readonly kind: 'request'; readonly startOver?: true }
 	/** Reattaches to the run the server keeps going after the connection dropped. */
 	| { readonly kind: 'resume-stream' }
 	| { readonly kind: 'abort-request' }
@@ -211,14 +212,35 @@ export function canTryAgain(failure: ChatTurnFailure): boolean {
 
 /** Whether a user turn is running: Stop is offered and a new message queues. */
 export function isChatTurnBusy(state: ChatTurnState): boolean {
-	return typedSwitch(state.kind, {
-		...typedSwitchGroup(
-			state.kind,
-			['requesting', 'streaming', 'continuing', 'stopping'],
-			() => true
-		),
-		...typedSwitchGroup(state.kind, ['idle', 'waiting', 'failed'], () => false)
-	})
+	return isOneOf(
+		['requesting', 'streaming', 'continuing', 'stopping'],
+		state.kind
+	)
+}
+
+/**
+ * Whether a composer may send: there is text or a file, no upload runs, and a
+ * message that cannot be held (one with files, or any with `queue: false`)
+ * does not meet a busy turn.
+ */
+export function canSendMessage(
+	text: string,
+	turn: ChatTurnState,
+	options: {
+		readonly files?: readonly unknown[]
+		readonly uploading?: boolean
+		readonly queue?: boolean
+	}
+): boolean {
+	if (options.uploading === true) return false
+
+	const hasFiles = (options.files?.length ?? 0) > 0
+
+	if ((hasFiles || options.queue === false) && isChatTurnBusy(turn)) {
+		return false
+	}
+
+	return hasFiles || text.trim() !== ''
 }
 
 /**
@@ -230,30 +252,19 @@ function reduceIdle(
 	state: Extract<ChatTurnState, { kind: 'idle' }>,
 	event: ChatTurnEvent
 ): ChatTurnTransition {
-	return typedSwitch(event, 'kind', {
-		'message-submitted': (message) => startUserTurn(message),
-		'changes-waiting': (waiting) => waitForUser(newUserTurn(), waiting.changes),
-		'approval-sent': () => refuseUnaskedRequest(state),
-		'stream-watched': () => watchStream('idle'),
-		'regenerate-pressed': () => regenerate(),
-		...typedSwitchGroup(
-			event,
-			'kind',
-			[
-				'content-shown',
-				'request-finished',
-				'answer-truncated',
-				'error-response',
-				'connection-lost',
-				'follow-up-ready',
-				'stop-pressed',
-				'try-again-pressed',
-				'resume-pressed',
-				'nothing-to-resume'
-			],
-			() => unchanged(state)
-		)
-	})
+	return typedSwitch(
+		event,
+		'kind',
+		{
+			'message-submitted': (message) => startUserTurn(message),
+			'changes-waiting': (waiting) =>
+				waitForUser(newUserTurn(), waiting.changes),
+			'approval-sent': () => refuseUnaskedRequest(state),
+			'stream-watched': () => watchStream('idle'),
+			'regenerate-pressed': () => regenerate()
+		},
+		() => unchanged(state)
+	)
 }
 
 function reduceRequesting(
@@ -262,55 +273,47 @@ function reduceRequesting(
 ): ChatTurnTransition {
 	const { userTurn } = state
 
-	return typedSwitch(event, 'kind', {
-		'message-submitted': (message) => queueMessage(state, message),
-		'content-shown': (): ChatTurnTransition => ({
-			state: {
-				kind: 'streaming',
-				userTurn: { ...userTurn, watching: false }
-			},
-			effects: NO_EFFECTS
-		}),
-		'request-finished': (finished) =>
-			finishRequest(userTurn, finished.continues),
-		'changes-waiting': (waiting) => waitForUser(userTurn, waiting.changes),
-		'connection-lost': (lost) => {
-			if (userTurn.watching !== false) {
-				return stopWatching(userTurn)
-			}
+	return typedSwitch(
+		event,
+		'kind',
+		{
+			'message-submitted': (message) => queueMessage(state, message),
+			'content-shown': (): ChatTurnTransition => ({
+				state: {
+					kind: 'streaming',
+					userTurn: { ...userTurn, watching: false }
+				},
+				effects: NO_EFFECTS
+			}),
+			'request-finished': (finished) =>
+				finishRequest(userTurn, finished.continues),
+			'changes-waiting': (waiting) => waitForUser(userTurn, waiting.changes),
+			'connection-lost': (lost) => {
+				if (userTurn.watching !== false) {
+					return stopWatching(userTurn)
+				}
 
-			return userTurn.retried
-				? failUserTurn(userTurn, { kind: 'connection-lost' })
-				: retryRequest(state, lost.resumable)
+				return userTurn.retried
+					? failUserTurn(userTurn, { kind: 'connection-lost' })
+					: retryRequest(state, lost.resumable)
+			},
+			'error-response': (response) =>
+				userTurn.watching === false
+					? failUserTurn(userTurn, failureOf(response))
+					: stopWatching(userTurn),
+			// Cut off before anything was shown, as inside hidden reasoning.
+			'answer-truncated': () =>
+				userTurn.watching === false
+					? failUserTurn(userTurn, { kind: 'truncated' })
+					: stopWatching(userTurn),
+			'nothing-to-resume': () =>
+				userTurn.watching === false
+					? failUserTurn(userTurn, { kind: 'connection-lost' })
+					: stopWatching(userTurn),
+			'stop-pressed': () => abortRequest(userTurn)
 		},
-		'error-response': (response) =>
-			userTurn.watching === false
-				? failUserTurn(userTurn, failureOf(response))
-				: stopWatching(userTurn),
-		// Cut off before anything was shown, as inside hidden reasoning.
-		'answer-truncated': () =>
-			userTurn.watching === false
-				? failUserTurn(userTurn, { kind: 'truncated' })
-				: stopWatching(userTurn),
-		'nothing-to-resume': () =>
-			userTurn.watching === false
-				? failUserTurn(userTurn, { kind: 'connection-lost' })
-				: stopWatching(userTurn),
-		'stop-pressed': () => abortRequest(userTurn),
-		...typedSwitchGroup(
-			event,
-			'kind',
-			[
-				'follow-up-ready',
-				'try-again-pressed',
-				'regenerate-pressed',
-				'approval-sent',
-				'resume-pressed',
-				'stream-watched'
-			],
-			() => unchanged(state)
-		)
-	})
+		() => unchanged(state)
+	)
 }
 
 /**
@@ -323,35 +326,27 @@ function reduceStreaming(
 ): ChatTurnTransition {
 	const { userTurn } = state
 
-	return typedSwitch(event, 'kind', {
-		'message-submitted': (message) => queueMessage(state, message),
-		'request-finished': (finished) =>
-			finishRequest(userTurn, finished.continues),
-		'changes-waiting': (waiting) => waitForUser(userTurn, waiting.changes),
-		'connection-lost': (lost) =>
-			lost.resumable && !userTurn.retried
-				? retryRequest(state, true)
-				: failUserTurn(userTurn, { kind: 'connection-lost' }),
-		'nothing-to-resume': () =>
-			failUserTurn(userTurn, { kind: 'connection-lost' }),
-		'error-response': (response) => failUserTurn(userTurn, failureOf(response)),
-		'answer-truncated': () => failUserTurn(userTurn, { kind: 'truncated' }),
-		'stop-pressed': () => abortRequest(userTurn),
-		...typedSwitchGroup(
-			event,
-			'kind',
-			[
-				'content-shown',
-				'follow-up-ready',
-				'try-again-pressed',
-				'regenerate-pressed',
-				'approval-sent',
-				'resume-pressed',
-				'stream-watched'
-			],
-			() => unchanged(state)
-		)
-	})
+	return typedSwitch(
+		event,
+		'kind',
+		{
+			'message-submitted': (message) => queueMessage(state, message),
+			'request-finished': (finished) =>
+				finishRequest(userTurn, finished.continues),
+			'changes-waiting': (waiting) => waitForUser(userTurn, waiting.changes),
+			'connection-lost': (lost) =>
+				lost.resumable && !userTurn.retried
+					? retryRequest(state, true)
+					: failUserTurn(userTurn, { kind: 'connection-lost' }),
+			'nothing-to-resume': () =>
+				failUserTurn(userTurn, { kind: 'connection-lost' }),
+			'error-response': (response) =>
+				failUserTurn(userTurn, failureOf(response)),
+			'answer-truncated': () => failUserTurn(userTurn, { kind: 'truncated' }),
+			'stop-pressed': () => abortRequest(userTurn)
+		},
+		() => unchanged(state)
+	)
 }
 
 /** Between two requests, while the session carries out client actions. No request is in flight. */
@@ -361,33 +356,19 @@ function reduceContinuing(
 ): ChatTurnTransition {
 	const { userTurn } = state
 
-	return typedSwitch(event, 'kind', {
-		'message-submitted': (message) => queueMessage(state, message),
-		'follow-up-ready': () =>
-			userTurn.followUps < CHAT_FOLLOW_UP_BUDGET
-				? sendFollowUp(userTurn)
-				: failUserTurn(userTurn, { kind: 'follow-up-budget-exhausted' }),
-		'stop-pressed': () => endUserTurn(userTurn),
-		...typedSwitchGroup(
-			event,
-			'kind',
-			[
-				'content-shown',
-				'request-finished',
-				'answer-truncated',
-				'error-response',
-				'connection-lost',
-				'try-again-pressed',
-				'regenerate-pressed',
-				'changes-waiting',
-				'approval-sent',
-				'resume-pressed',
-				'stream-watched',
-				'nothing-to-resume'
-			],
-			() => unchanged(state)
-		)
-	})
+	return typedSwitch(
+		event,
+		'kind',
+		{
+			'message-submitted': (message) => queueMessage(state, message),
+			'follow-up-ready': () =>
+				userTurn.followUps < CHAT_FOLLOW_UP_BUDGET
+					? sendFollowUp(userTurn)
+					: failUserTurn(userTurn, { kind: 'follow-up-budget-exhausted' }),
+			'stop-pressed': () => endUserTurn(userTurn)
+		},
+		() => unchanged(state)
+	)
 }
 
 /** Stop was pressed: however the request in flight settles, the user turn ends. */
@@ -395,37 +376,27 @@ function reduceStopping(
 	state: Extract<ChatTurnState, { kind: 'stopping' }>,
 	event: ChatTurnEvent
 ): ChatTurnTransition {
-	return typedSwitch(event, 'kind', {
-		'message-submitted': (message) => queueMessage(state, message),
-		...typedSwitchGroup(
-			event,
-			'kind',
-			[
-				'request-finished',
-				'answer-truncated',
-				'connection-lost',
-				'error-response',
-				'changes-waiting',
-				'nothing-to-resume'
-			],
-			() => endUserTurn(state.userTurn)
-		),
-		...typedSwitchGroup(
-			event,
-			'kind',
-			[
-				'content-shown',
-				'follow-up-ready',
-				'stop-pressed',
-				'try-again-pressed',
-				'regenerate-pressed',
-				'approval-sent',
-				'resume-pressed',
-				'stream-watched'
-			],
-			() => unchanged(state)
-		)
-	})
+	return typedSwitch(
+		event,
+		'kind',
+		{
+			'message-submitted': (message) => queueMessage(state, message),
+			...typedSwitchGroup(
+				event,
+				'kind',
+				[
+					'request-finished',
+					'answer-truncated',
+					'connection-lost',
+					'error-response',
+					'changes-waiting',
+					'nothing-to-resume'
+				],
+				() => endUserTurn(state.userTurn)
+			)
+		},
+		() => unchanged(state)
+	)
 }
 
 /**
@@ -438,65 +409,41 @@ function reduceWaiting(
 	state: Extract<ChatTurnState, { kind: 'waiting' }>,
 	event: ChatTurnEvent
 ): ChatTurnTransition {
-	return typedSwitch(event, 'kind', {
-		'message-submitted': (message) => moveOn(state.changes, message),
-		'approval-sent': () => sendApprovalAnswers(state),
-		'resume-pressed': (pressed) => resumeRun(state, pressed.resume),
-		...typedSwitchGroup(
-			event,
-			'kind',
-			[
-				'content-shown',
-				'request-finished',
-				'answer-truncated',
-				'error-response',
-				'connection-lost',
-				'follow-up-ready',
-				'stop-pressed',
-				'try-again-pressed',
-				'regenerate-pressed',
-				'changes-waiting',
-				'stream-watched',
-				'nothing-to-resume'
-			],
-			() => unchanged(state)
-		)
-	})
+	return typedSwitch(
+		event,
+		'kind',
+		{
+			'message-submitted': (message) => moveOn(state.changes, message),
+			'approval-sent': () => sendApprovalAnswers(state),
+			'resume-pressed': (pressed) => resumeRun(state, pressed.resume)
+		},
+		() => unchanged(state)
+	)
 }
 
 function reduceFailed(
 	state: Extract<ChatTurnState, { kind: 'failed' }>,
 	event: ChatTurnEvent
 ): ChatTurnTransition {
-	return typedSwitch(event, 'kind', {
-		'message-submitted': (message) => startUserTurn(message),
-		'try-again-pressed': () =>
-			canTryAgain(state.failure) ? tryAgain(state.resume) : unchanged(state),
-		'regenerate-pressed': () => regenerate(),
-		'changes-waiting': (waiting) => waitForUser(newUserTurn(), waiting.changes),
-		'approval-sent': () => refuseUnaskedRequest(state),
-		// Only a dropped connection leaves a run on the server to reattach to.
-		'stream-watched': () =>
-			state.failure.kind === 'connection-lost'
-				? watchStream('failed')
-				: unchanged(state),
-		...typedSwitchGroup(
-			event,
-			'kind',
-			[
-				'content-shown',
-				'request-finished',
-				'answer-truncated',
-				'error-response',
-				'connection-lost',
-				'follow-up-ready',
-				'stop-pressed',
-				'resume-pressed',
-				'nothing-to-resume'
-			],
-			() => unchanged(state)
-		)
-	})
+	return typedSwitch(
+		event,
+		'kind',
+		{
+			'message-submitted': (message) => startUserTurn(message),
+			'try-again-pressed': () =>
+				canTryAgain(state.failure) ? tryAgain(state.resume) : unchanged(state),
+			'regenerate-pressed': () => regenerate(),
+			'changes-waiting': (waiting) =>
+				waitForUser(newUserTurn(), waiting.changes),
+			'approval-sent': () => refuseUnaskedRequest(state),
+			// Only a dropped connection leaves a run on the server to reattach to.
+			'stream-watched': () =>
+				state.failure.kind === 'connection-lost'
+					? watchStream('failed')
+					: unchanged(state)
+		},
+		() => unchanged(state)
+	)
 }
 
 function isBlank(event: Extract<ChatTurnEvent, { kind: 'message-submitted' }>) {
@@ -524,7 +471,7 @@ function startUserTurn(
 function regenerate(): ChatTurnTransition {
 	return {
 		state: { kind: 'requesting', userTurn: newUserTurn() },
-		effects: [{ kind: 'request' }]
+		effects: [{ kind: 'request', startOver: true }]
 	}
 }
 
@@ -548,15 +495,18 @@ function stopWatching(userTurn: ChatUserTurn): ChatTurnTransition {
 		: endUserTurn(userTurn)
 }
 
+/** Try again writes the answer again, or sends the failed request's resume again. */
 function tryAgain(resume: RunResume | undefined): ChatTurnTransition {
-	const userTurn =
-		resume === undefined
-			? newUserTurn()
-			: { ...newUserTurn(), resume, resumedRunIds: [resume.runId] }
+	if (resume === undefined) {
+		return regenerate()
+	}
 
 	return {
-		state: { kind: 'requesting', userTurn },
-		effects: [requestEffectOf(userTurn)]
+		state: {
+			kind: 'requesting',
+			userTurn: { ...newUserTurn(), resume, resumedRunIds: [resume.runId] }
+		},
+		effects: [{ kind: 'resume-run', resume }]
 	}
 }
 

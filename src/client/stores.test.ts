@@ -3,7 +3,8 @@ import { z } from 'zod'
 
 import { defineClientAction } from './actions'
 import { createCardRegistry, foldToolParts } from './cards'
-import { type ToolPart, toolPartStatus } from './messages'
+import { toolPartStatus } from './messages'
+import type { ToolPart } from './parts'
 import { createOptimisticRatings } from './ratings'
 import { createScreenContextStack } from './screen-context'
 
@@ -237,7 +238,6 @@ describe('createScreenContextStack', () => {
 		expect(stack.read()).toBe('Budget: 100')
 
 		stack.unpin()
-		stack.focusNone('chat-tab')
 
 		expect(stack.read()).toBeUndefined()
 		expect(stack.actions()).toEqual([])

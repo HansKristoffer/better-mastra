@@ -1,17 +1,13 @@
 /**
  * React bindings for a chat session: the session's state and the chat's
  * messages as hook state, the screen context a screen registers while it has
- * focus, the streaming word reveal, and the tool cards of a message. Works
- * the same in React Native: nothing here touches the DOM.
+ * focus, and the streaming word reveal. Works the same in React Native:
+ * nothing here touches the DOM.
  */
 
 import type { FileUIPart } from 'ai'
 import {
-	type ComponentType,
-	createElement,
 	type EffectCallback,
-	Fragment,
-	type ReactNode,
 	useCallback,
 	useEffect,
 	useId,
@@ -21,33 +17,26 @@ import {
 	useSyncExternalStore
 } from 'react'
 
+import {
+	DEFAULT_CHAT_THROTTLE_MS,
+	throttleChatSubscribe
+} from '../client/chat.js'
 import type {
 	AttachmentDraft,
 	AttachmentDraftOptions,
-	Card,
-	CardRegistry,
-	CardSchemas,
-	ChangeMark,
 	ChatSession,
 	ChatSessionSnapshot,
 	ChatSnapshot,
 	DraftFile,
 	ScreenContextStack,
 	ScreenEntry,
-	ToolPart,
 	TurnView,
 	TurnViewOptions
 } from '../client/index.js'
-import {
-	createAttachmentDraft,
-	DEFAULT_CHAT_THROTTLE_MS,
-	isChatTurnBusy,
-	nextRevealLength,
-	pendingApproval,
-	REVEAL_STEP_MS,
-	readTurnView,
-	throttleChatSubscribe
-} from '../client/index.js'
+import { createAttachmentDraft, readTurnView } from '../client/index.js'
+import { nextRevealLength, REVEAL_STEP_MS } from '../client/reveal.js'
+import { respondToApproval } from '../client/session.js'
+import { canSendMessage } from '../client/turn.js'
 
 // TYPES
 
@@ -92,61 +81,6 @@ export type UseFocusEffect = (effect: EffectCallback) => void
 export interface UseScreenContextOptions {
 	/** Your router's focus hook, such as expo-router's `useFocusEffect`; without one the screen goes on top when it mounts. */
 	readonly useFocusEffect?: UseFocusEffect
-	/** False takes the screen off the stack, for a drawer that is closed. */
-	readonly enabled?: boolean
-}
-
-/** The component for each card kind; `silent` draws nothing and needs none. */
-export type CardComponents<S extends CardSchemas> = {
-	readonly [K in Exclude<Card<S>['kind'], 'silent'>]: ComponentType<{
-		readonly card: Extract<Card<S>, { kind: K }>
-	}>
-}
-
-/** A run of steps as a `fold` of the app's own may give it, without `working` and `failed`. */
-type WithOptionalSummary<Item> = Item extends { readonly kind: 'steps' }
-	? Omit<Item, 'working' | 'failed'> & {
-			readonly working?: boolean
-			readonly failed?: number
-		}
-	: Item
-
-/** What `ToolParts` reads of a registry: `createCardRegistry`'s, or the app's own `fold`. */
-export interface FoldsToolParts<S extends CardSchemas> {
-	readonly fold: (
-		parts: readonly ToolPart[],
-		options?: Parameters<CardRegistry<S>['fold']>[1]
-	) => readonly WithOptionalSummary<
-		ReturnType<CardRegistry<S>['fold']>[number]
-	>[]
-}
-
-export interface ToolPartsProps<S extends CardSchemas> {
-	/** Neighbouring tool parts of one message, such as a `tools` block of `toMessageBlocks`. */
-	readonly parts: readonly ToolPart[]
-	readonly registry: FoldsToolParts<S>
-	readonly cards: CardComponents<S>
-	/** Wraps each run of steps, such as an activity list; the steps draw one after another when left out. */
-	readonly Steps?: ComponentType<{
-		readonly cards: readonly Card<S>[]
-		readonly children?: ReactNode
-		/** The turn is busy and a step runs, or the run ends the message (`last`). */
-		readonly working: boolean
-		/** How many steps failed. */
-		readonly failed: number
-	}>
-	/** The turn view's `busy`: each run of steps gets `working` and `failed` (`fold`). */
-	readonly busy?: boolean
-	/** The turn view's `waiting`. */
-	readonly waiting?: boolean
-	/** The turn view's `changeMarks`: a step the session marked counts as `toolPartStatus` reads it. */
-	readonly changeMarks?: ReadonlyMap<string, ChangeMark>
-	/** The id of the message these parts are in. With `latestAssistantId`, an older answer ignores `busy` and `waiting`. */
-	readonly messageId?: string | undefined
-	/** The turn view's `latestAssistantId`. */
-	readonly latestAssistantId?: string | undefined
-	/** These parts end the message, so the last run of steps stays `working` while busy. */
-	readonly last?: boolean
 }
 
 export interface UseChatComposerOptions {
@@ -214,23 +148,9 @@ export function useChatSession(
 			}),
 		[snapshot, chat, reasoningVisible, showsProgress, loading]
 	)
-	const respondToApproval = useCallback(
-		(approvalId: string, approved: boolean, reason?: string): boolean => {
-			const shown = pendingApproval(
-				session.getSnapshot().turn,
-				session.chat.getSnapshot().messages
-			)
-
-			if (shown?.approvalId !== approvalId) return false
-
-			session.answerApproval({
-				approvalId,
-				approved,
-				...(reason === undefined ? {} : { reason })
-			})
-
-			return true
-		},
+	const respond = useCallback(
+		(approvalId: string, approved: boolean, reason?: string) =>
+			respondToApproval(session, approvalId, approved, reason),
 		[session]
 	)
 
@@ -238,7 +158,7 @@ export function useChatSession(
 		...chat,
 		...snapshot,
 		view,
-		respondToApproval,
+		respondToApproval: respond,
 		send: session.send,
 		stop: session.stop,
 		tryAgain: session.tryAgain,
@@ -296,11 +216,12 @@ export function useChatComposer(
 	const submit = useCallback((): boolean => {
 		const current = latest.current
 
-		if (!canSendWith(current.text, current.state, current.options)) {
+		const files = current.options.files?.() ?? []
+
+		if (!canSend(current.text, current.state, current.options, files)) {
 			return false
 		}
 
-		const files = current.options.files?.() ?? []
 		const sent = current.state.send(
 			current.text,
 			files.length > 0 ? { files } : undefined
@@ -311,7 +232,12 @@ export function useChatComposer(
 		return sent
 	}, [setText])
 
-	return { text, setText, canSend: canSendWith(text, state, options), submit }
+	return {
+		text,
+		setText,
+		canSend: canSend(text, state, options, options.files?.() ?? []),
+		submit
+	}
 }
 
 /**
@@ -363,7 +289,6 @@ export function useScreenContext<T>(
 	options: UseScreenContextOptions = {}
 ): void {
 	const instanceId = useId()
-	const enabled = options.enabled ?? true
 	const latest = useRef(entry)
 	latest.current = entry
 
@@ -381,12 +306,8 @@ export function useScreenContext<T>(
 
 	useFocus(
 		useCallback(() => {
-			if (enabled) {
-				stack.focus(instanceId, registered)
-			} else {
-				stack.leave(instanceId)
-			}
-		}, [enabled, instanceId, registered, stack])
+			stack.focus(instanceId, registered)
+		}, [instanceId, registered, stack])
 	)
 
 	useEffect(() => () => stack.leave(instanceId), [instanceId, stack])
@@ -434,93 +355,19 @@ export function useWordReveal(text: string, streaming: boolean): string {
 	return streaming ? text.slice(0, shownLength) : text
 }
 
-// COMPONENTS
-
-/** Draws the cards of neighbouring tool parts, with each run of steps folded. */
-export function ToolParts<S extends CardSchemas>({
-	parts,
-	registry,
-	cards,
-	Steps,
-	busy,
-	waiting,
-	changeMarks,
-	messageId,
-	latestAssistantId,
-	last = false
-}: ToolPartsProps<S>): ReactNode {
-	return createElement(
-		Fragment,
-		null,
-		registry
-			.fold(parts, {
-				...(busy === undefined ? {} : { busy }),
-				...(waiting === undefined ? {} : { waiting }),
-				...(changeMarks === undefined ? {} : { changeMarks }),
-				messageId,
-				latestAssistantId,
-				last
-			})
-			.map((item) => {
-				if (item.kind === 'card') {
-					return drawCard(item.key, item.card, cards)
-				}
-
-				const drawn = item.cards.map((card) =>
-					drawCard(card.part.toolCallId, card, cards)
-				)
-
-				return Steps === undefined
-					? createElement(Fragment, { key: item.key }, drawn)
-					: createElement(
-							Steps,
-							{
-								key: item.key,
-								cards: item.cards,
-								working: item.working ?? false,
-								failed: item.failed ?? 0
-							},
-							drawn
-						)
-			})
-	)
-}
-
 // FUNCTIONS
 
-function drawCard<S extends CardSchemas>(
-	key: string,
-	card: Card<S>,
-	cards: CardComponents<S>
-): ReactNode {
-	if (card.kind === 'silent') {
-		return null
-	}
-
-	// The registry resolved `card` for its own kind, so its component takes it.
-	const component = cards[
-		card.kind as Exclude<Card<S>['kind'], 'silent'>
-	] as ComponentType<{
-		readonly card: Card<S>
-	}>
-
-	return createElement(component, { key, card })
-}
-
-function canSendWith(
+function canSend(
 	text: string,
 	state: Pick<ChatSessionState, 'turn'>,
-	options: UseChatComposerOptions
+	options: UseChatComposerOptions,
+	files: readonly FileUIPart[]
 ): boolean {
-	if (options.uploading?.() === true) return false
-
-	const hasFiles = (options.files?.() ?? []).length > 0
-	// A message with files cannot be held while the turn runs, nor any with `queue: false`.
-	if ((hasFiles || options.queue === false) && isChatTurnBusy(state.turn)) {
-		return false
-	}
-
-	return hasFiles || text.trim() !== ''
+	return canSendMessage(text, state.turn, {
+		files,
+		uploading: options.uploading?.() === true,
+		...(options.queue === undefined ? {} : { queue: options.queue })
+	})
 }
 
 function useMountEffect(effect: EffectCallback): void {

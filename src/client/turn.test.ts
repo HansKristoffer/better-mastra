@@ -249,7 +249,7 @@ describe('reduceChatTurn', () => {
 		expect(canTryAgain({ kind: 'truncated' })).toBe(true)
 		expect(reduceChatTurn(truncated, { kind: 'try-again-pressed' })).toEqual({
 			state: { kind: 'requesting', userTurn: NEW_USER_TURN },
-			effects: [{ kind: 'request' }]
+			effects: [{ kind: 'request', startOver: true }]
 		})
 
 		// Stop was pressed first: the user turn just ends
@@ -440,7 +440,7 @@ describe('reduceChatTurn', () => {
 		expect(reduceChatTurn(failed(true), { kind: 'try-again-pressed' })).toEqual(
 			{
 				state: { kind: 'requesting', userTurn: NEW_USER_TURN },
-				effects: [{ kind: 'request' }]
+				effects: [{ kind: 'request', startOver: true }]
 			}
 		)
 		expect(
