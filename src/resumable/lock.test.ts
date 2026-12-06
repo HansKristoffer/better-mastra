@@ -1,12 +1,22 @@
 import { describe, expect, test } from 'bun:test'
 
-import { createThreadLock } from './lock'
-import { bunRedis, type ThreadLockRedis } from './redis'
+import {
+	CLAIM_SCRIPT,
+	createLock,
+	createThreadLock,
+	RELEASE_SCRIPT,
+	RENEW_SCRIPT
+} from './lock'
+import type { ResumableRedis } from './redis'
 
 const tick = (ms = 0) => new Promise((resolve) => setTimeout(resolve, ms))
 const quiet = { warn() {} }
 
-/** One Redis shared by every lock made from it, with keys that expire. */
+/**
+ * One Redis shared by every lock made from it, with keys that expire. Its
+ * `eval` runs the lock's three scripts for a key that only ever holds a token;
+ * redis.integration.test.ts runs the real scripts.
+ */
 function fakeRedis() {
 	const values = new Map<string, { value: string; expiresAt: number }>()
 	const state = { down: false }
@@ -15,31 +25,40 @@ function fakeRedis() {
 		if (entry && entry.expiresAt <= Date.now()) values.delete(key)
 		return values.get(key)
 	}
-	const op = async <T>(run: () => T): Promise<T> => {
-		if (state.down) throw new Error('redis down')
-		return run()
+	const redis: Pick<ResumableRedis, 'eval'> = {
+		eval: async (script, [key = ''], [token, ms]) => {
+			if (state.down) throw new Error('redis down')
+			const entry = live(key)
+			if (script === CLAIM_SCRIPT) {
+				if (entry) return 0
+				values.set(key, {
+					value: String(token),
+					expiresAt: Date.now() + Number(ms)
+				})
+				return 1
+			}
+			if (!entry || entry.value !== token) return 0
+			if (script === RENEW_SCRIPT) entry.expiresAt = Date.now() + Number(ms)
+			if (script === RELEASE_SCRIPT) values.delete(key)
+			return 1
+		}
 	}
-	const redis: ThreadLockRedis = {
-		setIfAbsent: (key, value, ttlMs) =>
-			op(() => {
-				if (live(key)) return false
-				values.set(key, { value, expiresAt: Date.now() + ttlMs })
-				return true
-			}),
-		deleteIfEquals: (key, value) =>
-			op(() => {
-				if (live(key)?.value === value) values.delete(key)
-			}),
-		expireIfEquals: (key, value, ttlMs) =>
-			op(() => {
-				const entry = live(key)
-				if (entry?.value !== value) return false
-				entry.expiresAt = Date.now() + ttlMs
-				return true
-			})
-	}
+	const lockWithTtl = (ttlMs: number) =>
+		createLock({
+			redis,
+			keyPrefix: 'thread-lock:',
+			ttlMs,
+			graceMs: 0,
+			label: 'thread lock',
+			logger: quiet
+		}).lock
 
-	return { redis, state, holds: (key: string) => live(key) !== undefined }
+	return {
+		redis,
+		state,
+		lockWithTtl,
+		holds: (key: string) => live(key) !== undefined
+	}
 }
 
 describe('createThreadLock', () => {
@@ -77,9 +96,9 @@ describe('createThreadLock', () => {
 
 	test('should keep a long turn held past the TTL, and let a dead holder expire', async () => {
 		// Given a short TTL
-		const { redis, holds } = fakeRedis()
-		const lock = createThreadLock({ redis, ttlMs: 60, logger: quiet })
-		const other = createThreadLock({ redis, ttlMs: 60, logger: quiet })
+		const { redis, holds, lockWithTtl } = fakeRedis()
+		const lock = lockWithTtl(60)
+		const other = lockWithTtl(60)
 
 		// When a turn runs for several TTLs
 		await lock({ threadId: 't' })
@@ -89,7 +108,7 @@ describe('createThreadLock', () => {
 		expect(await other({ threadId: 't' })).toBeNull()
 
 		// And a holder that died without releasing, here one whose key was never renewed, expires
-		await redis.setIfAbsent('thread-lock:dead', 'gone', 40)
+		await redis.eval(CLAIM_SCRIPT, ['thread-lock:dead'], ['gone', 40])
 		await tick(60)
 		expect(holds('thread-lock:dead')).toBe(false)
 		expect(await other({ threadId: 'dead' })).not.toBeNull()
@@ -97,9 +116,9 @@ describe('createThreadLock', () => {
 
 	test("should leave another holder's claim alone when a release comes after its own expired", async () => {
 		// Given a claim that expired because its renewals could not reach Redis
-		const { redis, state } = fakeRedis()
-		const lock = createThreadLock({ redis, ttlMs: 45, logger: quiet })
-		const other = createThreadLock({ redis, ttlMs: 10_000, logger: quiet })
+		const { redis, state, lockWithTtl } = fakeRedis()
+		const lock = lockWithTtl(45)
+		const other = lockWithTtl(10_000)
 		const release = await lock({ threadId: 't' })
 		state.down = true
 		await tick(80)
@@ -143,34 +162,5 @@ describe('createThreadLock', () => {
 		expect(await lock({ threadId: 't' })).toBeNull()
 		await release?.()
 		expect(await lock({ threadId: 't' })).not.toBeNull()
-	})
-})
-
-describe('the thread lock commands of bunRedis', () => {
-	test('should claim with SET NX PX and check the owner in a script on release and renewal', async () => {
-		// Given a client that records its commands and answers as Redis would
-		const sent: string[][] = []
-		const redis = bunRedis(
-			{
-				send: async (command, args) => {
-					sent.push([command, ...args])
-
-					return command === 'SET' ? 'OK' : 1
-				}
-			},
-			{ connect: async () => Promise.reject(new Error('not used')) }
-		)
-
-		// When the lock's three commands run
-		const claimed = await redis.setIfAbsent('k', 'token', 500)
-		const renewed = await redis.expireIfEquals('k', 'token', 500)
-		await redis.deleteIfEquals('k', 'token')
-
-		// Then the claim is atomic and the other two name the key and the owner's token
-		expect([claimed, renewed]).toEqual([true, true])
-		expect(sent[0]).toEqual(['SET', 'k', 'token', 'NX', 'PX', '500'])
-		expect(sent[1]?.slice(0, 1)).toEqual(['EVAL'])
-		expect(sent[1]?.slice(2)).toEqual(['1', 'k', 'token', '500'])
-		expect(sent[2]?.slice(2)).toEqual(['1', 'k', 'token'])
 	})
 })

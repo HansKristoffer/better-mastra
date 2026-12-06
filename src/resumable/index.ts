@@ -1,28 +1,31 @@
 import type { UIMessageChunk } from 'ai'
 import { getErrorMessage, safeJsonParse, throttle, withTimeout } from 'hanzio'
-import { createThreadLock, type ThreadLock } from './lock.js'
+import { createLock, type ThreadLock } from './lock.js'
 import {
 	type BlockingReader,
+	COMMAND_TIMEOUT_MS,
+	consoleLogger,
 	noRedis,
+	type ResumableLogger,
 	type ResumableRedis,
 	type StreamEntry,
-	type ThreadLockRedis
+	softRedis
 } from './redis.js'
 
 export {
 	createThreadLock,
 	type ThreadLock,
-	type ThreadLockLogger,
 	type ThreadLockOptions
 } from './lock.js'
-export { bunRedis, ioRedis, toEmbeddingCache, upstashRedis } from './redis.js'
-export { replayPrefixOf } from './replay.js'
-export type {
-	BlockingReader,
-	ResumableRedis,
-	StreamEntry,
-	ThreadLockRedis,
-	UpstashRedisLike
+export {
+	type BlockingReader,
+	bunRedis,
+	type ResumableLogger,
+	type ResumableRedis,
+	type StreamEntry,
+	toEmbeddingCache,
+	type UpstashRedisLike,
+	upstashRedis
 } from './redis.js'
 
 /**
@@ -64,15 +67,11 @@ export interface ResumableStreams {
 	close(): Promise<void>
 }
 
-export interface ResumableLogger {
-	warn(message: string, attributes?: Record<string, unknown>): void
-}
-
 /**
  * Where a thread's locator lives (which replica runs its turn), as an opaque
- * string. Defaults to a key of its own in `redis`. An app with its own
- * per-thread lock can keep the locator in the lock's value instead, so it
- * lives exactly as long as the lock and costs no extra key.
+ * string. `createChatCoordinator` keeps it in its thread lock's value; an app
+ * with its own per-thread lock can do the same, so it lives exactly as long
+ * as the lock and costs no extra key.
  */
 export interface ResumableLocator {
 	read(threadKey: string): Promise<string | null>
@@ -85,55 +84,54 @@ export interface ResumableLocator {
 		threadKey: string,
 		locator: string,
 		ttlMs: number
-	): Promise<string | null> | Promise<undefined> | Promise<void>
+		// biome-ignore lint/suspicious/noConfusingVoidType: a writer that cannot tell may be an async function returning nothing
+	): Promise<string | null | void>
 	/**
 	 * Renews the locator while the turn runs (every third of `locatorTtlMs`),
-	 * then shortens it to `graceMs` when the turn ends. Leave it out when the
+	 * then shortens it to the 30 s grace when the turn ends. Leave it out when the
 	 * app's lock owns the lifetime: the locator is gone when the lock is released.
 	 */
 	expire?(threadKey: string, ttlMs: number): Promise<void>
 }
 
-export interface ResumableStreamsOptions {
-	/**
-	 * Shares turns across replicas. Leave it out for one process (local
-	 * development, a single instance): turns are then resumable on it only.
-	 */
-	redis?: ResumableRedis
-	/** Where the thread locator is kept; needs `redis`. Default: `${keyPrefix}loc:<threadKey>` in `redis`. */
-	locator?: ResumableLocator
-	/** How long a finished turn stays resumable. Default 30 s. */
-	graceMs?: number
-	/** Above this the turn keeps running but new reconnects get 204. Default 2 MB. */
-	maxBufferBytes?: number
+interface ResumableStreamsBaseOptions {
 	/** TTL of the thread locator, renewed every third of it while the turn runs. Default 30 s. */
 	locatorTtlMs?: number
-	/** Batch window for mirroring chunks to a cross-replica reader. Default 50 ms. */
-	spillFlushMs?: number
-	/** A cross-replica reader without data this long checks whether the owner is still alive. Default 10 s. */
-	idleTimeoutMs?: number
-	/**
-	 * Upper bound on each Redis command before degrading cleanly, so a stalled
-	 * Redis socket never hangs a turn or reconnect. Default 2 s (0 disables).
-	 */
-	commandTimeoutMs?: number
-	/**
-	 * How long a stopped turn may take to end its stream. After it the run ends
-	 * with an `abort` chunk, so a tool that ignores its abort signal cannot
-	 * keep the turn open. Default 5 s.
-	 */
-	stopTimeoutMs?: number
 	/**
 	 * Upper bound for `close()` to wait on active turns. Default 90 s, past
 	 * `createChatAgent`'s 80 s turn timeout, so a deploy lets a turn the
 	 * agent allows finish. Keep the platform's own shutdown grace longer still.
 	 */
 	drainTimeoutMs?: number
-	/** Identifies this process. Default: a random UUID. */
-	replicaId?: string
 	keyPrefix?: string
 	logger?: ResumableLogger
 }
+
+export type ResumableStreamsOptions = ResumableStreamsBaseOptions &
+	(
+		| {
+				/** Shares turns across replicas, with `locator` naming where each thread's turn runs. */
+				redis: ResumableRedis
+				locator: ResumableLocator
+		  }
+		/** One process (local development, a single instance): turns are resumable on it only. */
+		| { redis?: undefined; locator?: undefined }
+	)
+
+/** How long a finished turn stays resumable. */
+const GRACE_MS = 30_000
+/** Above this the turn keeps running but new reconnects get 204. */
+const MAX_BUFFER_BYTES = 2_000_000
+/** Batch window for mirroring chunks to a cross-replica reader. */
+const SPILL_FLUSH_MS = 50
+/** A cross-replica reader without data this long checks whether the owner is still alive. */
+const IDLE_TIMEOUT_MS = 10_000
+/**
+ * How long a stopped turn may take to end its stream. After it the run ends
+ * with an `abort` chunk, so a tool that ignores its abort signal cannot keep
+ * the turn open.
+ */
+const STOP_TIMEOUT_MS = 5_000
 
 interface Locator {
 	streamId: string
@@ -186,7 +184,7 @@ interface LiveRun {
 	/** An XADD is in flight; chunks arriving meanwhile go out together after it. */
 	writing: boolean
 	pending: ChunkBuffer
-	/** Flushes `pending` on the leading edge, then at most once per `spillFlushMs`. */
+	/** Flushes `pending` on the leading edge, then at most once per `SPILL_FLUSH_MS`. */
 	scheduleFlush: (() => void) & { cancel(): void }
 	renewTimer?: ReturnType<typeof setInterval>
 	spillTimer?: ReturnType<typeof setInterval>
@@ -340,26 +338,24 @@ function parse<T>(raw: string | null | undefined): T | null {
 	return raw ? safeJsonParse<T>(raw).data : null
 }
 
+/** Without Redis no other replica asks where a turn runs. */
+const noLocator: ResumableLocator = {
+	read: async () => null,
+	write: async () => {}
+}
+
 export function createResumableStreams(
 	options: ResumableStreamsOptions
 ): ResumableStreams {
 	const {
 		redis = noRedis,
-		graceMs = 30_000,
-		maxBufferBytes = 2_000_000,
+		locator: locatorStore = noLocator,
 		locatorTtlMs = 30_000,
-		spillFlushMs = 50,
-		idleTimeoutMs = 10_000,
-		commandTimeoutMs = 2_000,
-		stopTimeoutMs = 5_000,
 		drainTimeoutMs = 90_000,
-		replicaId = crypto.randomUUID(),
 		keyPrefix = 'resumable:',
-		logger = {
-			// biome-ignore lint/suspicious/noConsole: default logger
-			warn: (message, attributes) => console.warn(message, attributes)
-		}
+		logger = consoleLogger
 	} = options
+	const replicaId = crypto.randomUUID()
 	/** The thread's current run, by thread key. */
 	const runs = new Map<string, LiveRun>()
 	/** Every run still in memory, including one a newer turn replaced, by stream id. */
@@ -367,39 +363,18 @@ export function createResumableStreams(
 	/** Active multiplexed cross-replica subscribers on this replica, keyed by stream id. */
 	const remoteSubscribers = new Map<string, Set<RemoteSubscriber>>()
 	const readers = new Set<BlockingReader>()
-	const locatorKey = (threadKey: string) => `${keyPrefix}loc:${threadKey}`
-	const locatorStore: ResumableLocator = options.locator ?? {
-		read: (threadKey) => redis.get(locatorKey(threadKey)),
-		write: (threadKey, locator, ttlMs) =>
-			redis.set(locatorKey(threadKey), locator, ttlMs),
-		expire: (threadKey, ttlMs) => redis.pexpire(locatorKey(threadKey), ttlMs)
-	}
 	const controlChannel = (owner: string) => `${keyPrefix}ctl:${owner}`
 	const spillKey = (streamId: string) => `${keyPrefix}spill:${streamId}`
-	const spillTtlSeconds = Math.ceil(graceMs / 1000) + SPILL_TTL_SECONDS
+	const spillTtlSeconds = Math.ceil(GRACE_MS / 1000) + SPILL_TTL_SECONDS
 	let unsubscribe: Promise<(() => Promise<void>) | undefined> | undefined
 	let closed = false
 
-	/** Redis failures (and stalls past `commandTimeoutMs`) never fail a turn: log and degrade. */
-	const soft = <T>(op: string, promise: Promise<T>): Promise<T | undefined> => {
-		const guarded =
-			commandTimeoutMs > 0 ? withTimeout(promise, commandTimeoutMs) : promise
-		return guarded.catch((error) => {
-			logger.warn(`resumable: redis ${op} failed`, {
-				error: getErrorMessage(error)
-			})
-			return undefined
-		})
-	}
+	const soft = softRedis('resumable', logger)
 
 	function ensureSubscribed() {
-		unsubscribe ??= (
-			commandTimeoutMs > 0
-				? withTimeout(
-						redis.subscribe(controlChannel(replicaId), onControl),
-						commandTimeoutMs
-					)
-				: redis.subscribe(controlChannel(replicaId), onControl)
+		unsubscribe ??= withTimeout(
+			redis.subscribe(controlChannel(replicaId), onControl),
+			COMMAND_TIMEOUT_MS
 		).catch((error) => {
 			logger.warn('resumable: control channel subscribe failed', {
 				error: getErrorMessage(error)
@@ -538,8 +513,8 @@ export function createResumableStreams(
 			}
 		}
 		if (!run.overflow) {
-			run.bytes += append(run.chunks, chunk, maxBufferBytes)
-			if (run.bytes > maxBufferBytes) {
+			run.bytes += append(run.chunks, chunk, MAX_BUFFER_BYTES)
+			if (run.bytes > MAX_BUFFER_BYTES) {
 				run.overflow = true
 				run.chunks = createChunkBuffer()
 				logger.warn(
@@ -549,7 +524,7 @@ export function createResumableStreams(
 			}
 		}
 		if (run.spill === 'live') {
-			append(run.pending, chunk, maxBufferBytes)
+			append(run.pending, chunk, MAX_BUFFER_BYTES)
 			run.scheduleFlush()
 		}
 	}
@@ -572,11 +547,11 @@ export function createResumableStreams(
 			runs.get(run.threadKey) !== run ||
 			run.abort.signal.reason === ('superseded' satisfies TurnAbortReason)
 		if (locatorStore.expire && !replaced)
-			void soft('pexpire', locatorStore.expire(run.threadKey, graceMs))
+			void soft('pexpire', locatorStore.expire(run.threadKey, GRACE_MS))
 		run.evictTimer = setTimeout(() => {
 			streams.delete(run.streamId)
 			if (runs.get(run.threadKey) === run) runs.delete(run.threadKey)
-		}, graceMs)
+		}, GRACE_MS)
 		run.evictTimer.unref?.()
 		run.resolveFinished()
 	}
@@ -588,7 +563,7 @@ export function createResumableStreams(
 			deadline = setTimeout(() => {
 				push(run, { type: 'abort' })
 				void reader.cancel().catch(() => {})
-			}, stopTimeoutMs)
+			}, STOP_TIMEOUT_MS)
 			deadline.unref?.()
 		}
 		run.abort.signal.addEventListener('abort', onAbort, { once: true })
@@ -756,7 +731,7 @@ export function createResumableStreams(
 		}
 
 		// Wait for the owner's first push or sync ack, catching up from the stream if needed.
-		const ackDeadline = Date.now() + Math.min(idleTimeoutMs, SPILL_ACK_MS)
+		const ackDeadline = Date.now() + Math.min(IDLE_TIMEOUT_MS, SPILL_ACK_MS)
 		while (!released) {
 			if (needsSync) {
 				const ok = await catchUp()
@@ -849,11 +824,11 @@ export function createResumableStreams(
 							return
 						}
 
-						await waitSignal(idleTimeoutMs)
+						await waitSignal(IDLE_TIMEOUT_MS)
 						if (released) return closeQuietly(controller)
 						if (queue.length > 0 || needsSync) continue
 
-						// Quiet for `idleTimeoutMs`: catch up once in case Pub/Sub dropped, then check owner liveness.
+						// Quiet for `IDLE_TIMEOUT_MS`: catch up once in case Pub/Sub dropped, then check owner liveness.
 						if (!(await catchUp())) return end(interrupted)
 						if (queue.length > 0) continue
 
@@ -900,7 +875,7 @@ export function createResumableStreams(
 			entries = await reader.xread(
 				key,
 				'0',
-				Math.min(idleTimeoutMs, SPILL_ACK_MS)
+				Math.min(IDLE_TIMEOUT_MS, SPILL_ACK_MS)
 			)
 		} catch (error) {
 			if (!released)
@@ -924,7 +899,7 @@ export function createResumableStreams(
 				}
 				try {
 					while (!entries.length) {
-						entries = await reader.xread(key, lastId, idleTimeoutMs)
+						entries = await reader.xread(key, lastId, IDLE_TIMEOUT_MS)
 						if (entries.length) break
 						// A failed read is a Redis blip, not a dead owner: keep waiting.
 						const current = await soft('get', locatorStore.read(threadKey))
@@ -993,7 +968,7 @@ export function createResumableStreams(
 				spillSubscribers: new Set(),
 				writing: false,
 				pending: createChunkBuffer(),
-				scheduleFlush: throttle(() => flush(run), spillFlushMs),
+				scheduleFlush: throttle(() => flush(run), SPILL_FLUSH_MS),
 				finished,
 				resolveFinished
 			}
@@ -1010,12 +985,10 @@ export function createResumableStreams(
 				if (!subscribed || runs.get(threadKey) !== run) return
 				const replaced = await soft(
 					'set',
-					Promise.resolve(
-						locatorStore.write(
-							threadKey,
-							locator,
-							run.done ? graceMs : locatorTtlMs
-						)
+					locatorStore.write(
+						threadKey,
+						locator,
+						run.done ? GRACE_MS : locatorTtlMs
 					)
 				)
 				// A turn the thread ran on another replica would keep running there, unreachable.
@@ -1112,61 +1085,9 @@ export function createResumableStreams(
 	}
 }
 
-const GRACE_PREFIX = 'grace|'
-const CLAIM_COORDINATED_SCRIPT = `
-local v = redis.call('GET', KEYS[1])
-if not v or string.sub(v, 1, 6) == 'grace|' then
-  redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
-  return 1
-end
-return 0
-`
-const WRITE_LOCATOR_SCRIPT = `
-local v = redis.call('GET', KEYS[1])
-if v and string.sub(v, 1, #ARGV[1] + 1) == ARGV[1] .. '|' then
-  local prev = string.sub(v, #ARGV[1] + 2)
-  redis.call('SET', KEYS[1], ARGV[1] .. '|' .. ARGV[2], 'PX', ARGV[3])
-  return prev
-end
-if v == ARGV[1] then
-  redis.call('SET', KEYS[1], ARGV[1] .. '|' .. ARGV[2], 'PX', ARGV[3])
-  return nil
-end
-return nil
-`
-const RENEW_COORDINATED_SCRIPT = `
-local v = redis.call('GET', KEYS[1])
-if v and (v == ARGV[1] or string.sub(v, 1, #ARGV[1] + 1) == ARGV[1] .. '|') then
-  return redis.call('PEXPIRE', KEYS[1], ARGV[2])
-end
-return 0
-`
-const RELEASE_COORDINATED_SCRIPT = `
-local v = redis.call('GET', KEYS[1])
-if not v then return 0 end
-if v == ARGV[1] then
-  return redis.call('DEL', KEYS[1])
-end
-if string.sub(v, 1, #ARGV[1] + 1) == ARGV[1] .. '|' then
-  local loc = string.sub(v, #ARGV[1] + 2)
-  if tonumber(ARGV[2]) > 0 and #loc > 0 then
-    redis.call('SET', KEYS[1], 'grace|' .. loc, 'PX', ARGV[2])
-  else
-    redis.call('DEL', KEYS[1])
-  end
-  return 1
-end
-return 0
-`
-
-export interface ChatCoordinatorOptions extends Omit<
-	ResumableStreamsOptions,
-	'locator' | 'redis'
-> {
-	/** Shared Redis adapter (`bunRedis`, `ioRedis`, `upstashRedis`). Omit for single-process mode. */
-	readonly redis?: ResumableRedis & ThreadLockRedis
-	/** Lock/locator TTL while a turn runs. Default 30 s. */
-	readonly ttlMs?: number
+export interface ChatCoordinatorOptions extends ResumableStreamsBaseOptions {
+	/** Shared Redis adapter (`bunRedis`, `upstashRedis`). Omit for single-process mode. */
+	readonly redis?: ResumableRedis
 }
 
 export interface ChatCoordinator {
@@ -1186,142 +1107,77 @@ export function createChatCoordinator(
 ): ChatCoordinator {
 	const {
 		redis,
-		ttlMs = options.locatorTtlMs ?? 30_000,
-		graceMs = 30_000,
-		commandTimeoutMs = 2_000,
 		keyPrefix = 'chat:',
-		logger = {
-			// biome-ignore lint/suspicious/noConsole: default logger
-			warn: (message, attributes) => console.warn(message, attributes)
-		},
+		logger = consoleLogger,
 		...rest
 	} = options
-
-	if (!redis?.eval) {
-		const lock = createThreadLock({
-			...(redis && { redis }),
-			ttlMs,
-			commandTimeoutMs,
-			keyPrefix: `${keyPrefix}lock:`,
-			logger
+	const lockPrefix = `${keyPrefix}turn:`
+	const { lock, tokenOf } = createLock({
+		redis,
+		keyPrefix: lockPrefix,
+		ttlMs: rest.locatorTtlMs ?? 30_000,
+		graceMs: GRACE_MS,
+		label: 'chat coordinator',
+		logger
+	})
+	const resumable = createResumableStreams({
+		...rest,
+		keyPrefix,
+		logger,
+		...(redis && {
+			redis,
+			locator: lockLocator(redis, lockPrefix, tokenOf)
 		})
-		const resumable = createResumableStreams({
-			...(redis && { redis }),
-			graceMs,
-			locatorTtlMs: ttlMs,
-			commandTimeoutMs,
-			keyPrefix,
-			logger,
-			...rest
-		})
-		return { lock, resumable, close: () => resumable.close() }
-	}
+	})
+	return { lock, resumable, close: () => resumable.close() }
+}
 
-	const keyOf = (threadId: string) => `${keyPrefix}turn:${threadId}`
-	const heldTokens = new Map<string, string>()
-	const soft = async <T>(
-		op: string,
-		work: Promise<T>
-	): Promise<T | undefined> => {
-		try {
-			return commandTimeoutMs > 0
-				? await withTimeout(work, commandTimeoutMs)
-				: await work
-		} catch (error) {
-			logger.warn(`chat coordinator: redis ${op} failed`, {
-				error: getErrorMessage(error)
-			})
-			return undefined
-		}
-	}
+/**
+ * Sets the key's value to `token|locator` while it holds the token (alone or
+ * with an earlier locator) and returns the locator it replaced.
+ */
+const WRITE_LOCATOR_SCRIPT = `
+local v = redis.call('GET', KEYS[1])
+if v and string.sub(v, 1, #ARGV[1] + 1) == ARGV[1] .. '|' then
+  local prev = string.sub(v, #ARGV[1] + 2)
+  redis.call('SET', KEYS[1], ARGV[1] .. '|' .. ARGV[2], 'PX', ARGV[3])
+  return prev
+end
+if v == ARGV[1] then
+  redis.call('SET', KEYS[1], ARGV[1] .. '|' .. ARGV[2], 'PX', ARGV[3])
+  return nil
+end
+return nil
+`
 
-	const lock: ThreadLock = async ({ threadId }) => {
-		if (heldTokens.has(threadId)) return null
-		const token = crypto.randomUUID()
-		heldTokens.set(threadId, token)
-
-		const key = keyOf(threadId)
-		const claimed = await soft(
-			'claim',
-			redis.eval!(CLAIM_COORDINATED_SCRIPT, [key], [token, ttlMs])
-		)
-
-		if (claimed === 0) {
-			heldTokens.delete(threadId)
-			return null
-		}
-
-		const renewal =
-			claimed === 1
-				? setInterval(async () => {
-						const renewed = await soft(
-							'renewal',
-							redis.eval!(RENEW_COORDINATED_SCRIPT, [key], [token, ttlMs])
-						)
-						if (renewed === 0) {
-							clearInterval(renewal)
-							logger.warn(
-								'chat coordinator: the claim was lost before its release',
-								{ threadId }
-							)
-						}
-					}, ttlMs / 3)
-				: undefined
-		renewal?.unref?.()
-
-		return async () => {
-			clearInterval(renewal)
-			if (heldTokens.get(threadId) === token) heldTokens.delete(threadId)
-			await soft(
-				'release',
-				redis.eval!(RELEASE_COORDINATED_SCRIPT, [key], [token, graceMs])
-			)
-		}
-	}
-
-	const locator: ResumableLocator = {
+/**
+ * The locator in the coordinator lock's value, after the holder's token (or
+ * after `grace|` once released). Written only while this process holds the
+ * thread's lock; renewed and expired by the lock, so it has no `expire`.
+ */
+function lockLocator(
+	redis: ResumableRedis,
+	lockPrefix: string,
+	tokenOf: (threadId: string) => string | undefined
+): ResumableLocator {
+	return {
 		async read(threadKey) {
-			const raw = await redis.get(keyOf(threadKey))
+			const raw = await redis.get(lockPrefix + threadKey)
 			if (!raw) return null
 			const sep = raw.indexOf('|')
 			return sep === -1 ? null : raw.slice(sep + 1) || null
 		},
-		async write(threadKey, value, writeTtlMs) {
-			const token = heldTokens.get(threadKey)
-			if (!token) {
-				// Fallback when `resumable.start()` is called without holding `lock`.
-				const prev = await redis.set(
-					keyOf(threadKey),
-					`${GRACE_PREFIX}${value}`,
-					writeTtlMs
-				)
-				if (!prev) return null
-				const sep = prev.indexOf('|')
-				return sep === -1 ? null : prev.slice(sep + 1) || null
-			}
-			const prev = await redis.eval!(
+		async write(threadKey, value, ttlMs) {
+			const token = tokenOf(threadKey)
+			// A turn that ended (and released its lock) before the write landed
+			// keeps no locator: writing one could overwrite the next holder's claim.
+			if (!token) return null
+			const prev = await redis.eval(
 				WRITE_LOCATOR_SCRIPT,
-				[keyOf(threadKey)],
-				[token, value, writeTtlMs]
+				[lockPrefix + threadKey],
+				[token, value, ttlMs]
 			)
 			return typeof prev === 'string' && prev.length > 0 ? prev : null
 		}
-	}
-
-	const resumable = createResumableStreams({
-		redis,
-		locator,
-		graceMs,
-		locatorTtlMs: ttlMs,
-		commandTimeoutMs,
-		keyPrefix,
-		logger,
-		...rest
-	})
-
-	return {
-		lock,
-		resumable,
-		close: () => resumable.close()
 	}
 }
