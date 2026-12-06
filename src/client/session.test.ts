@@ -132,15 +132,12 @@ function session(
 	server: ReturnType<typeof fakeServer>,
 	options: Partial<ChatSessionOptions> = {}
 ): ChatSession {
-	let id = 0
-
 	return createChatSession({
 		threadId: 'thread-1',
 		transport: {
 			api: 'https://api.test/chat',
 			fetch: createChatFetch({ fetch: server.fetch, delay: async () => {} })
 		},
-		generateId: () => `id-${++id}`,
 		...options
 	})
 }
@@ -1008,56 +1005,6 @@ describe('createChatSession', () => {
 		expect(server.requests).toHaveLength(1)
 	})
 
-	test('unwraps static run_page_action dispatcher calls and guards against repeats', async () => {
-		const ran: unknown[] = []
-		const server = fakeServer([
-			stream([
-				{ type: 'start', messageId: 'a1' },
-				{
-					type: 'tool-input-available',
-					toolCallId: 'c1',
-					toolName: 'run_page_action',
-					input: { action: 'filter', input: { status: 'open' } }
-				},
-				{ type: 'finish' }
-			]),
-			stream([
-				{
-					type: 'tool-input-available',
-					toolCallId: 'c2',
-					toolName: 'run_page_action',
-					input: { action: 'filter', input: { status: 'open' } }
-				},
-				{ type: 'finish' }
-			]),
-			stream([
-				{ type: 'text-start', id: 't-final' },
-				{ type: 'text-delta', id: 't-final', delta: 'Filtreret.' },
-				{ type: 'text-end', id: 't-final' },
-				{ type: 'finish' }
-			])
-		])
-		const chat = session(server, {
-			clientActions: [
-				defineClientAction({
-					name: 'filter',
-					description: 'Filter list',
-					inputSchema: z.object({ status: z.string() }),
-					handler: async (input) => {
-						ran.push(input)
-						return { ok: true }
-					}
-				})
-			]
-		})
-
-		chat.send('Vis åbne')
-		await settled(chat)
-
-		expect(ran).toEqual([{ status: 'open' }])
-		expect(texts(chat.chat.messages)).toEqual(['Vis åbne', 'Filtreret.'])
-	})
-
 	test('detaches locally without posting /stop when setFocused(false) runs on a resumable session', async () => {
 		const live = heldStream([
 			{ type: 'start', messageId: 'a1' },
@@ -1091,24 +1038,25 @@ describe('createChatSession', () => {
 		chat.dispose()
 	})
 
-	test('evicts least-recently-used idle sessions past maxSessions', () => {
-		const sessions = createChatSessions(
-			(id) =>
-				createChatSession({
-					threadId: id,
-					transport: { api: 'https://api.test/chat' }
-				}),
-			{ maxSessions: 2 }
+	test('evicts least-recently-used idle sessions past 50', () => {
+		const sessions = createChatSessions((id) =>
+			createChatSession({
+				threadId: id,
+				transport: { api: 'https://api.test/chat' }
+			})
 		)
 
-		const first = sessions.get('t1')
-		const second = sessions.get('t2')
-		sessions.focus('t2')
-		// Touching t3 evicts t1 (idle & unfocused), keeping focused t2 and new t3
-		sessions.get('t3')
+		const first = sessions.get('t0')
+		const focused = sessions.get('t1')
+		sessions.focus('t1')
+		for (let index = 2; index <= 50; index += 1) {
+			sessions.get(`t${index}`)
+		}
+		// The 51st session evicts t0 (idle, unfocused), never the focused t1
+		sessions.get('t-new')
 
-		expect(sessions.get('t2')).toBe(second)
-		expect(sessions.get('t1')).not.toBe(first)
+		expect(sessions.get('t1')).toBe(focused)
+		expect(sessions.get('t0')).not.toBe(first)
 		sessions.clear()
 	})
 })

@@ -17,36 +17,15 @@ import {
 import { typedSwitch, typedSwitchGroup } from 'hanzio'
 
 import {
-	ANSWER_COMPLETE_PART,
 	isUserFacingPart,
-	REPLY_SUGGESTION_MAX_LENGTH,
-	REPLY_SUGGESTIONS_MAX,
-	REPLY_SUGGESTIONS_PART,
 	TRIPWIRE_PART,
-	toReplySuggestions,
-	toUserFacingMessage,
-	USER_MESSAGE_PART
+	toReplySuggestions
 } from '../protocol/index.js'
+import { isFinishedState, type MessagePart, type ToolPart } from './parts.js'
 import { readSuspendedRun } from './pending.js'
 import type { ChangeMark } from './turn.js'
 
-export {
-	ANSWER_COMPLETE_PART,
-	isUserFacingPart,
-	REPLY_SUGGESTION_MAX_LENGTH,
-	REPLY_SUGGESTIONS_MAX,
-	REPLY_SUGGESTIONS_PART,
-	toReplySuggestions,
-	toUserFacingMessage,
-	USER_MESSAGE_PART
-}
-
 // TYPES
-
-type MessagePart = UIMessage['parts'][number]
-
-/** A tool call in a message, from a typed tool or a dynamic one. */
-export type ToolPart = Extract<MessagePart, { readonly toolCallId: string }>
 
 /** One block a message draws, in the order of its parts. */
 export type MessageBlock =
@@ -256,21 +235,13 @@ export function toolPartStatus(
 }
 
 /** Whether the turn's `busy` and `waiting` speak for the part's message: only the newest answer runs. */
-function isTurnMessage(
+export function isTurnMessage(
 	options: Pick<ToolPartStatusOptions, 'messageId' | 'latestAssistantId'>
 ): boolean {
 	return (
 		options.messageId === undefined ||
 		options.latestAssistantId === undefined ||
 		options.messageId === options.latestAssistantId
-	)
-}
-
-function isFinishedState(state: ToolPart['state']): boolean {
-	return (
-		state === 'output-available' ||
-		state === 'output-error' ||
-		state === 'output-denied'
 	)
 }
 
@@ -559,8 +530,7 @@ function carriesClientResults(
 		(part) =>
 			isToolUIPart(part) &&
 			(part.state === 'approval-responded' ||
-				((part.state === 'output-available' || part.state === 'output-error') &&
-					options.isClientResult?.(part) === true))
+				(isToolResultPart(part) && options.isClientResult?.(part) === true))
 	)
 }
 

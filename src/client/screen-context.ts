@@ -2,9 +2,9 @@
  * Which screen the chat is about: a stack of the screens, cards and drawers
  * that registered a context, ordered by focus rather than mount, because tabs
  * stay mounted. The chat's own modal never registers, so the screen the user
- * came from stays on top; a chat tab goes on top as no screen. Each entry
- * reads its context through a function when a request goes out, so a screen
- * whose data changes never registers again.
+ * came from stays on top. Each entry reads its context through a function
+ * when a request goes out, so a screen whose data changes never registers
+ * again.
  */
 
 import { createEmitter } from 'hanzio'
@@ -24,8 +24,6 @@ export interface ScreenEntry<T> {
 export interface ScreenContextStack<T> {
 	/** Puts the entry on top, adding it when it is not on the stack. */
 	readonly focus: (instanceId: string, entry: ScreenEntry<T>) => void
-	/** Puts a chat that is about no screen on top: while it has focus, requests carry no context. */
-	readonly focusNone: (instanceId: string) => void
 	/** Takes the entry off the stack. */
 	readonly leave: (instanceId: string) => void
 	/**
@@ -44,8 +42,7 @@ export interface ScreenContextStack<T> {
 
 interface StackItem<T> {
 	readonly instanceId: string
-	/** Undefined for a chat that is about no screen. */
-	readonly entry: ScreenEntry<T> | undefined
+	readonly entry: ScreenEntry<T>
 }
 
 interface Pinned<T> {
@@ -71,18 +68,15 @@ export function createScreenContextStack<T>(): ScreenContextStack<T> {
 		changes.emit('change')
 	}
 
-	const putOnTop = (instanceId: string, entry: ScreenEntry<T> | undefined) => {
-		commit([
-			...stack.filter((item) => item.instanceId !== instanceId),
-			{ instanceId, entry }
-		])
-	}
-
 	const top = () => stack.at(-1)?.entry
 
 	return {
-		focus: putOnTop,
-		focusNone: (instanceId) => putOnTop(instanceId, undefined),
+		focus: (instanceId, entry) => {
+			commit([
+				...stack.filter((item) => item.instanceId !== instanceId),
+				{ instanceId, entry }
+			])
+		},
 		leave: (instanceId) => {
 			if (stack.some((item) => item.instanceId === instanceId)) {
 				commit(stack.filter((item) => item.instanceId !== instanceId))

@@ -15,18 +15,12 @@ import {
 } from 'hanzio'
 import { z } from 'zod'
 
-import {
-	CLIENT_ACTION_DISPATCHER_TOOL,
-	type ClientToolDef
-} from '../protocol/index.js'
+import type { ClientToolDef } from '../protocol/index.js'
 import { compactJsonSchema } from '../protocol/jsonSchema.js'
 import { currentUserTurn } from './messages.js'
-
-export { CLIENT_ACTION_DISPATCHER_TOOL, type ClientToolDef }
+import { type MessagePart, stepAround } from './parts.js'
 
 // TYPES
-
-type MessagePart = UIMessage['parts'][number]
 
 /** Where the call sits, for an action with its own policy on repeats or shared steps. */
 export interface ClientActionContext {
@@ -264,8 +258,7 @@ export function toClientToolDefs(
 }
 
 /**
- * Carries out the client action a tool call names (including calls wrapped in
- * `CLIENT_ACTION_DISPATCHER_TOOL` `{ action, input }`) and posts its result on
+ * Carries out the client action a tool call names and posts its result on
  * the chat; null when no action has that name (a server tool: its result
  * arrives on the stream). A call the user turn already made with the same input
  * (`null`s aside) is refused instead of carried out again, unless the action
@@ -277,49 +270,13 @@ export function toClientToolDefs(
 export function runClientAction(
 	chat: ClientActionChat,
 	actions: readonly ClientAction[],
-	toolCall: ClientToolCall,
-	options: { readonly dispatcherTool?: string | false } = {}
+	toolCall: ClientToolCall
 ): Promise<void> | null {
-	const dispatcher =
-		options.dispatcherTool === false
-			? undefined
-			: (options.dispatcherTool ?? CLIENT_ACTION_DISPATCHER_TOOL)
-	const isDispatched =
-		dispatcher !== undefined && toolCall.toolName === dispatcher
-
-	let targetName = toolCall.toolName
-	let targetInput = toolCall.input
-	if (isDispatched) {
-		if (
-			!isRecord(toolCall.input) ||
-			typeof toolCall.input.action !== 'string'
-		) {
-			return Promise.resolve(
-				chat.addToolOutput({
-					state: 'output-error',
-					tool: toolCall.toolName,
-					toolCallId: toolCall.toolCallId,
-					errorText: CLIENT_ACTION_INVALID_INPUT
-				})
-			)
-		}
-		targetName = toolCall.input.action
-		targetInput = toolCall.input.input ?? {}
-	}
-
-	const action = actions.find((candidate) => candidate.name === targetName)
+	const action = actions.find(
+		(candidate) => candidate.name === toolCall.toolName
+	)
 
 	if (action === undefined) {
-		if (isDispatched) {
-			return Promise.resolve(
-				chat.addToolOutput({
-					state: 'output-error',
-					tool: toolCall.toolName,
-					toolCallId: toolCall.toolCallId,
-					errorText: CLIENT_ACTION_UNAVAILABLE
-				})
-			)
-		}
 		return null
 	}
 
@@ -338,13 +295,7 @@ export function runClientAction(
 	}
 
 	return (async () => {
-		const repeated = isRepeatInTurn(
-			chat.messages,
-			action,
-			toolCall,
-			targetInput,
-			dispatcher
-		)
+		const repeated = isRepeatInTurn(chat.messages, action, toolCall)
 
 		if (repeated && action.onRepeat === undefined) {
 			await fail(CLIENT_ACTION_REPEATED)
@@ -354,8 +305,8 @@ export function runClientAction(
 
 		try {
 			const output = await (repeated && action.onRepeat
-				? action.onRepeat(targetInput, context)
-				: action.run(targetInput, context))
+				? action.onRepeat(toolCall.input, context)
+				: action.run(toolCall.input, context))
 
 			await chat.addToolOutput({
 				tool: toolCall.toolName,
@@ -375,39 +326,23 @@ export function runClientAction(
 function isRepeatInTurn(
 	messages: readonly UIMessage[],
 	action: ClientAction,
-	toolCall: ClientToolCall,
-	targetInput: unknown,
-	dispatcher: string | undefined
+	toolCall: ClientToolCall
 ): boolean {
-	const key = callKey(action, targetInput)
+	const key = callKey(action, toolCall.input)
 
 	return currentUserTurn(messages).some((message) =>
-		message.parts.some((part) => {
-			if (
-				!isToolUIPart(part) ||
-				part.toolCallId === toolCall.toolCallId ||
-				part.state !== 'output-available'
-			) {
-				return false
-			}
-			const partName = getToolName(part)
-			if (partName === action.name) {
-				return callKey(action, part.input) === key
-			}
-			if (
-				dispatcher !== undefined &&
-				partName === dispatcher &&
-				isRecord(part.input) &&
-				part.input.action === action.name
-			) {
-				return callKey(action, part.input.input ?? {}) === key
-			}
-			return false
-		})
+		message.parts.some(
+			(part) =>
+				isToolUIPart(part) &&
+				part.toolCallId !== toolCall.toolCallId &&
+				part.state === 'output-available' &&
+				getToolName(part) === action.name &&
+				callKey(action, part.input) === key
+		)
 	)
 }
 
-/** The parts between the `step-start` before the call and the next one; none when the call is not in the last message. */
+/** The parts of the model step that made the call; none when the call is not in the last message. */
 function stepOf(
 	messages: readonly UIMessage[],
 	toolCallId: string
@@ -417,20 +352,7 @@ function stepOf(
 		(part) => isToolUIPart(part) && part.toolCallId === toolCallId
 	)
 
-	if (at === -1) {
-		return []
-	}
-
-	// The tsconfig lib predates `findLastIndex`.
-	const start = parts
-		.slice(0, at)
-		.map((part) => part.type)
-		.lastIndexOf('step-start')
-	const end = parts.findIndex(
-		(part, index) => index > at && part.type === 'step-start'
-	)
-
-	return parts.slice(start + 1, end === -1 ? undefined : end)
+	return at === -1 ? [] : stepAround(parts, at)
 }
 
 /** The input with the model's nulls left out, so the same call matches however the model wrote it. */

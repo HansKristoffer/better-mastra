@@ -8,41 +8,35 @@
 import { getToolName, isToolUIPart, type UIMessage } from 'ai'
 import { isRecord, typedSwitch } from 'hanzio'
 
-import { APPROVAL_ID_SEPARATOR } from '../protocol/index.js'
+import type { z } from 'zod'
 
-export { APPROVAL_ID_SEPARATOR }
+import {
+	APPROVAL_ID_SEPARATOR,
+	type pendingChangeSchema
+} from '../protocol/index.js'
+import {
+	isFinishedState,
+	isWaitingState,
+	type MessagePart,
+	stepAround,
+	type ToolPart
+} from './parts.js'
 
 // TYPES
 
-/** A change waiting for the user in the thread, as the server lists it (Mastra's `listSuspendedRuns`). */
-export type PendingChange =
-	| {
-			readonly kind: 'approval'
-			readonly runId: string
-			readonly toolCallId: string
-			readonly toolName: string
-			/** The approval id the app answers with `answerApproval`. */
-			readonly approvalId: string
-			/** What the tool is about to be called with: confirming a change you cannot see is not consent. */
-			readonly input?: unknown
-	  }
-	| {
-			readonly kind: 'suspended'
-			readonly runId: string
-			readonly toolCallId: string
-			readonly toolName: string
-			/** The tool's `suspendPayload`: what its card shows while it waits. */
-			readonly payload: unknown
-	  }
+/**
+ * A change waiting for the user in the thread, as the server lists it
+ * (Mastra's `listSuspendedRuns`): an approval, answered by its `approvalId`
+ * with the `input` the tool is about to run with (confirming a change you
+ * cannot see is not consent), or a suspended run with the tool's
+ * `suspendPayload` as `payload`, what its card shows while it waits.
+ */
+export type PendingChange = Readonly<z.infer<typeof pendingChangeSchema>>
 
 /** A waiting approval with the input its tool would run with: what an approval prompt shows. */
 export type PendingApproval = Extract<PendingChange, { kind: 'approval' }> & {
 	readonly input: unknown
 }
-
-type MessagePart = UIMessage['parts'][number]
-
-type ToolPart = Extract<MessagePart, { readonly toolCallId: string }>
 
 // CONSTANTS
 
@@ -119,11 +113,9 @@ export function isApprovalStepAnswered(
 		return false
 	}
 
-	// The tsconfig lib predates `findLastIndex`.
-	const stepStart = last.parts
-		.map((part) => part.type)
-		.lastIndexOf('step-start')
-	const step = last.parts.slice(stepStart + 1).filter(isToolUIPart)
+	const step = stepAround(last.parts, last.parts.length - 1).filter(
+		isToolUIPart
+	)
 
 	return (
 		step.some((part) => part.state === 'approval-responded') &&
@@ -177,7 +169,7 @@ function waitingCallIdOf(part: MessagePart): string[] {
 
 	return isToolUIPart(part) &&
 		!part.providerExecuted &&
-		(part.state === 'input-available' || part.state === 'approval-requested')
+		isWaitingState(part.state)
 		? [part.toolCallId]
 		: []
 }
@@ -210,7 +202,7 @@ function restoreParts(
 			return isPendingRunPart(part, pendingChanges) ? [] : [part]
 		}
 
-		if (!isToolUIPart(part) || !isWaitingToolPart(part)) {
+		if (!isToolUIPart(part) || !isWaitingState(part.state)) {
 			return [part]
 		}
 
@@ -252,11 +244,6 @@ function toSuspendedPart(
 			suspendPayload: pending.payload
 		}
 	} as MessagePart
-}
-
-/** A tool call the run has not finished: waiting for its input, an approval or a resume. */
-function isWaitingToolPart(part: ToolPart): boolean {
-	return part.state === 'input-available' || part.state === 'approval-requested'
 }
 
 function isPendingChangeOf(change: PendingChange, part: ToolPart): boolean {
@@ -316,12 +303,7 @@ export function pendingApproval(
 }
 
 function isAnsweredState(state: ToolPart['state']): boolean {
-	return (
-		state === 'approval-responded' ||
-		state === 'output-available' ||
-		state === 'output-error' ||
-		state === 'output-denied'
-	)
+	return state === 'approval-responded' || isFinishedState(state)
 }
 
 function toolPartOf(

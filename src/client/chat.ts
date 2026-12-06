@@ -164,26 +164,6 @@ export class ObservableChat<
 /** Default render throttle (ms) for streaming chat updates (~25 fps). */
 export const DEFAULT_CHAT_THROTTLE_MS = 40
 
-/** A subscribe whose listener hears at most one change per `ms`, the last one always: a render throttle for a streaming answer. */
-export function throttleSubscribe(
-	subscribe: (listener: () => void) => () => void,
-	ms: number | undefined
-): (listener: () => void) => () => void {
-	if (ms === undefined || ms <= 0) {
-		return subscribe
-	}
-
-	return (listener) => {
-		const throttled = throttle(listener, ms)
-		const unsubscribe = subscribe(() => throttled())
-
-		return () => {
-			throttled.cancel()
-			unsubscribe()
-		}
-	}
-}
-
 /**
  * Throttles intra-message streaming deltas while flushing structural changes
  * (status transitions, new/removed messages, errors) immediately with zero lag.
