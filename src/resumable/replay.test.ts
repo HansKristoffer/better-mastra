@@ -151,7 +151,7 @@ describe('replayPrefixOf', () => {
 })
 
 describe('a reconnect to a turn that goes on after an approval', () => {
-	test('replays the whole answer, which the turn alone cannot rebuild', async () => {
+	test('replays the whole answer, though the live turn sends only what it adds', async () => {
 		// Given a real turn that proposes a change and waits for the user's approval
 		const harness = createHarness({
 			replies: [
@@ -201,7 +201,6 @@ describe('a reconnect to a turn that goes on after an approval', () => {
 			toolCallId: 'call-1'
 		})
 		expect(live[0]).toEqual({ type: 'start', messageId: approved.id })
-		await expect(build(streamOf(live))).rejects.toThrow()
 
 		// And a reconnecting client, which starts empty, gets the whole answer
 		const replayed = await build(

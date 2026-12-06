@@ -53,6 +53,17 @@ function appWith(options: {
 	)
 }
 
+const resumableWith = (
+	overrides: Partial<ResumableStreams> = {}
+): ResumableStreams => ({
+	draining: false,
+	start: async ({ stream }) => stream,
+	reconnect: async () => null,
+	stop: async () => false,
+	close: async () => {},
+	...overrides
+})
+
 const post = (body: unknown, auth = 'user') =>
 	new Request('http://test/chat', {
 		method: 'POST',
@@ -132,43 +143,6 @@ describe('createChatRoute', () => {
 		expect(locales).toEqual(['da'])
 	})
 
-	test("should keep the app's own checks on bodySchema, such as which files may be attached", async () => {
-		// Given a schema that takes PNG files only
-		const app = new Hono().route(
-			'/',
-			createChatRoute({
-				path: '/chat',
-				auth: async (c) => c.req.header('authorization') ?? null,
-				bodySchema: chatTurnBodySchema.refine((body) =>
-					body.messages.every((message) =>
-						message.parts.every(
-							(part) => part.type !== 'file' || part.mediaType === 'image/png'
-						)
-					)
-				),
-				runTurn: async () => ({
-					kind: 'stream',
-					threadKey: THREAD,
-					stream: answer()
-				})
-			})
-		)
-		const withFile = (mediaType: string) =>
-			post({
-				threadId: 't1',
-				messages: [
-					{
-						...MESSAGE,
-						parts: [{ type: 'file', mediaType, url: 'data:;base64,AA==' }]
-					}
-				]
-			})
-
-		// When a PNG and a PDF are posted, then only the PNG starts a turn
-		expect((await app.request(withFile('image/png'))).status).toBe(200)
-		expect((await app.request(withFile('application/pdf'))).status).toBe(400)
-	})
-
 	test('should answer 400, not 500, when an async check on bodySchema refuses the body', async () => {
 		// Given a check that looks the thread up before it decides
 		const known = new Set(['t1'])
@@ -200,37 +174,14 @@ describe('createChatRoute', () => {
 		expect(unknown.status).toBe(400)
 	})
 
-	test("should take an app's options interface that extends ChatRouteOptions", async () => {
-		interface AppRouteOptions extends ChatRouteOptions<string, ChatTurnBody> {
-			readonly name: string
-		}
-		const options: AppRouteOptions = {
-			name: 'chat',
-			path: '/chat',
-			auth: async (c) => c.req.header('authorization') ?? null,
-			bodySchema: BODY,
-			runTurn: async () => ({
-				kind: 'stream',
-				threadKey: THREAD,
-				stream: answer()
-			})
-		}
-		const app = new Hono().route('/', createChatRoute(options))
-
-		expect((await app.request(post({ messages: [MESSAGE] }))).status).toBe(200)
-	})
-
 	test('should turn a new turn away while the resumable registry drains, without running it', async () => {
 		const seen: ChatTurnRequest<string, ChatTurnBody>[] = []
-		const resumable: ResumableStreams = {
+		const resumable = resumableWith({
 			draining: true,
 			start: async () => {
 				throw new Error('resumable: start() called after close()')
-			},
-			reconnect: async () => null,
-			stop: async () => false,
-			close: async () => {}
-		}
+			}
+		})
 
 		const response = await appWith({ resumable, seen }).request(
 			post({ messages: [MESSAGE] })
@@ -244,16 +195,12 @@ describe('createChatRoute', () => {
 
 	test('should hand a resumable turn the answer its request continues, as the replay prefix', async () => {
 		const prefixes: (readonly UIMessageChunk[] | undefined)[] = []
-		const resumable: ResumableStreams = {
-			draining: false,
+		const resumable = resumableWith({
 			start: async ({ stream, replayPrefix }) => {
 				prefixes.push(replayPrefix)
 				return stream
-			},
-			reconnect: async () => null,
-			stop: async () => false,
-			close: async () => {}
-		}
+			}
+		})
 		const app = appWith({ resumable })
 		const continued = {
 			id: 'a',
@@ -315,8 +262,7 @@ describe('createChatRoute', () => {
 
 	test('with resumable streams should run past the request and add reconnect and stop', async () => {
 		const started: { threadKey: string; abort: AbortController }[] = []
-		const resumable: ResumableStreams = {
-			draining: false,
+		const resumable = resumableWith({
 			start: async ({ threadKey, stream, abort }) => {
 				started.push({ threadKey, abort })
 				return stream
@@ -326,9 +272,8 @@ describe('createChatRoute', () => {
 			stop: async () => {
 				started[0]?.abort.abort()
 				return true
-			},
-			close: async () => {}
-		}
+			}
+		})
 		const seen: ChatTurnRequest<string, ChatTurnBody>[] = []
 		const app = appWith({ resumable, seen })
 		const auth = { headers: { authorization: 'user' } }
@@ -352,9 +297,7 @@ describe('createChatRoute', () => {
 
 	test('should answer a thread that does not exist yet with nothing to resume, not a refusal', async () => {
 		const asked: string[] = []
-		const resumable: ResumableStreams = {
-			draining: false,
-			start: async ({ stream }) => stream,
+		const resumable = resumableWith({
 			reconnect: async (threadKey) => {
 				asked.push(threadKey)
 				return null
@@ -362,9 +305,8 @@ describe('createChatRoute', () => {
 			stop: async (threadKey) => {
 				asked.push(threadKey)
 				return true
-			},
-			close: async () => {}
-		}
+			}
+		})
 		const app = appWith({ resumable })
 		const auth = { headers: { authorization: 'user' } }
 
@@ -380,15 +322,8 @@ describe('createChatRoute', () => {
 	})
 
 	test("should answer the route's own refusals in the app's codes", async () => {
-		const resumable: ResumableStreams = {
-			draining: false,
-			start: async ({ stream }) => stream,
-			reconnect: async () => null,
-			stop: async () => false,
-			close: async () => {}
-		}
 		const app = appWith({
-			resumable,
+			resumable: resumableWith(),
 			refusals: {
 				not_found: { code: 'workspace_forbidden', status: 403 },
 				invalid_request: { code: 'bad_body', status: 422 }

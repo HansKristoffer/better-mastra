@@ -591,12 +591,7 @@ describe('reduceChatTurn', () => {
 			const frozen = structuredClone(state)
 
 			for (const event of ALL_EVENTS) {
-				const next = reduceChatTurn(state, event)
-
-				if (next.effects.length === 0 && next.state !== state) {
-					expect(next.state).not.toBe(state)
-				}
-
+				reduceChatTurn(state, event)
 				expect(state).toEqual(frozen)
 			}
 		}

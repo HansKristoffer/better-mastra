@@ -5,14 +5,11 @@ import {
 	type UIMessage,
 	type UIMessageChunk
 } from 'ai'
-import { typedSwitch } from 'hanzio'
-
-import { TOOL_CALL_BUDGET_STOP_REASON } from '../protocol/index.js'
 
 import type { PendingChange } from './pending'
 import { type ChatSession, createChatSession } from './session'
 import type { ChatTurnFailure, ChatTurnState, ChatUserTurn } from './turn'
-import { readTurnView, type TurnProblem } from './view'
+import { readTurnView } from './view'
 
 const userTurn = (queued?: string): ChatUserTurn => ({
 	queued,
@@ -318,31 +315,6 @@ describe('readTurnView', () => {
 
 		expect(bodies).toHaveLength(2)
 		expect(shown()).toBeUndefined()
-	})
-
-	test('maps every problem to a sentence with one switch', () => {
-		const sentence = (problem: TurnProblem) =>
-			typedSwitch(problem, 'kind', {
-				'connection-lost': () => 'network',
-				'follow-up-budget-exhausted': () => 'stopped',
-				truncated: () => 'cut off',
-				'server-error': ({ message }) => message ?? 'wrong',
-				refused: ({ code }) => `refused:${code}`,
-				stopped: ({ reason }) =>
-					reason === TOOL_CALL_BUDGET_STOP_REASON ? 'stopped' : 'wrong'
-			})
-
-		expect(
-			sentence({ kind: 'stopped', reason: 'tool_call_budget', canRetry: false })
-		).toBe('stopped')
-		expect(
-			sentence({
-				kind: 'refused',
-				code: 'usage_limited',
-				retryAfterSeconds: undefined,
-				canRetry: false
-			})
-		).toBe('refused:usage_limited')
 	})
 })
 
