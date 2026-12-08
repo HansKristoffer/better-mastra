@@ -311,6 +311,11 @@ export function createChatSession<TResumeData = unknown>(
 	let offersReplies = true
 	/** The messages on screen when the request started; the answer it streams is not among them. */
 	let shownBeforeRequest = new Set<string>()
+	/**
+	 * The parts each stored message showed when a stored page arrived during a
+	 * reattach: they were on screen already, so only parts added later count.
+	 */
+	let storedShownParts = new Map<string, number>()
 	let requestError: Error | undefined
 	let requestEnd: RequestEnd | undefined
 	/**
@@ -440,7 +445,7 @@ export function createChatSession<TResumeData = unknown>(
 	const unsubscribeChat = chat.subscribe(() => {
 		if (disposed) return
 
-		if (snapshot.turn.kind === 'requesting' && shownNow() > shownPartsBefore) {
+		if (snapshot.turn.kind === 'requesting' && showsNewParts()) {
 			dispatch({ kind: 'content-shown' })
 		}
 
@@ -590,6 +595,17 @@ export function createChatSession<TResumeData = unknown>(
 		return countShownParts(chat.lastMessage, isUserFacing)
 	}
 
+	/** The newest message shows parts the request added, not ones a stored page brought. */
+	function showsNewParts(): boolean {
+		const last = chat.lastMessage
+		const before =
+			last === undefined
+				? shownPartsBefore
+				: (storedShownParts.get(last.id) ?? shownPartsBefore)
+
+		return shownNow() > before
+	}
+
 	/** A request of the user turn is in flight. */
 	function isInFlight(): boolean {
 		return isOneOf(['requesting', 'streaming'], snapshot.turn.kind)
@@ -712,6 +728,7 @@ export function createChatSession<TResumeData = unknown>(
 
 	function resetRequest(): void {
 		shownBeforeRequest = new Set(chat.messages.map((message) => message.id))
+		storedShownParts = new Map()
 		takeReplySuggestions()
 
 		if (snapshot.answerComplete) {
@@ -1064,6 +1081,12 @@ export function createChatSession<TResumeData = unknown>(
 			}
 
 			if (watching) {
+				for (const message of rebuilt) {
+					storedShownParts.set(
+						message.id,
+						countShownParts(message, isUserFacing)
+					)
+				}
 				chat.messages = mergeThreadMessages(rebuilt, chat.messages)
 				shownBeforeRequest = new Set(chat.messages.map((message) => message.id))
 				return
