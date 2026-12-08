@@ -867,6 +867,43 @@ describe('runChatTurn', () => {
 		)
 		expect(texts).toEqual([['Mad?'], ['Andet svar.']])
 	})
+
+	test('should keep a later question and its answer when an earlier answer is written again', async () => {
+		// Given a thread that went on after the first answer, from another client
+		const harness = createHarness({
+			replies: [
+				textReply('Første svar.'),
+				textReply('Svar om transport.'),
+				textReply('Nyt første svar.')
+			]
+		})
+		const first = userMessage('Mad?')
+		const second = userMessage('Transport?')
+		await readTurn(await harness.run({ messages: [first] }))
+		await readTurn(await harness.run({ messages: [second] }))
+
+		// When a client that missed the second regenerates the first
+		await readTurn(
+			await harness.run({ messages: [first], trigger: 'regenerate-message' })
+		)
+
+		// Then only the first answer is replaced; the later question and its answer stay
+		const { messages } = await harness.memory.recall({
+			...harness.threadKey,
+			perPage: false
+		})
+		const texts = messages.map((message) =>
+			message.content.parts.flatMap((part) =>
+				part.type === 'text' ? [part.text] : []
+			)
+		)
+		expect(texts).toEqual([
+			['Mad?'],
+			['Transport?'],
+			['Svar om transport.'],
+			['Nyt første svar.']
+		])
+	})
 })
 
 /** The assistant message with its approval request answered yes. */

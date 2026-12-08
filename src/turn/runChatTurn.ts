@@ -817,7 +817,13 @@ async function forgetAnswerAfter(
 	const index = stored.findIndex(
 		(storedMessage) => storedMessage.id === message.id
 	)
-	const answer = index === -1 ? [] : stored.slice(index + 1)
+	// Only the answer to this message: a later question, sent from another
+	// client, and its answer stay.
+	const next = stored.findIndex(
+		(storedMessage, at) => at > index && storedMessage.role === 'user'
+	)
+	const answer =
+		index === -1 ? [] : stored.slice(index + 1, next === -1 ? undefined : next)
 
 	if (answer.length > 0) {
 		await memory.deleteMessages(answer.map((storedMessage) => storedMessage.id))
