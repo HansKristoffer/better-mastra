@@ -2,6 +2,13 @@
 
 A release with a breaking or wiring change has upgrade notes in [UPGRADING.md](./UPGRADING.md), which ships beside this file: the removed exports with their replacements, the wiring as code, and a check for duplicate peers.
 
+## [0.15.0](https://github.com/HansKristoffer/better-mastra/compare/v0.14.0...v0.15.0) (2026-12-09)
+
+
+### Features
+
+* harden chat turns, chat route, resumable streams, and studio guard ([#69](https://github.com/HansKristoffer/better-mastra/issues/69)) ([03534c2](https://github.com/HansKristoffer/better-mastra/commit/03534c24c4b94c9ff10b985b44672cd1767504eb))
+
 ## [0.14.0](https://github.com/HansKristoffer/better-mastra/compare/v0.13.0...v0.14.0) (2026-12-06)
 
 
