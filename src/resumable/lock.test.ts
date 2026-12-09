@@ -25,19 +25,28 @@ function fakeRedis() {
 		if (entry && entry.expiresAt <= Date.now()) values.delete(key)
 		return values.get(key)
 	}
-	const redis: Pick<ResumableRedis, 'eval'> = {
-		eval: async (script, [key = ''], [token, ms]) => {
+	const redis: Pick<ResumableRedis, 'eval' | 'get'> = {
+		get: async (key) => {
+			if (state.down) throw new Error('redis down')
+			return live(key)?.value ?? null
+		},
+		eval: async (script, [key = ''], [token, ms, meta]) => {
 			if (state.down) throw new Error('redis down')
 			const entry = live(key)
 			if (script === CLAIM_SCRIPT) {
 				if (entry) return 0
 				values.set(key, {
-					value: String(token),
+					value: meta ? `${String(token)}|${String(meta)}` : String(token),
 					expiresAt: Date.now() + Number(ms)
 				})
 				return 1
 			}
-			if (!entry || entry.value !== token) return 0
+			const expectedPrefix = `${String(token)}|`
+			if (
+				!entry ||
+				(entry.value !== token && !entry.value.startsWith(expectedPrefix))
+			)
+				return 0
 			if (script === RENEW_SCRIPT) entry.expiresAt = Date.now() + Number(ms)
 			if (script === RELEASE_SCRIPT) values.delete(key)
 			return 1
@@ -171,5 +180,21 @@ describe('createThreadLock', () => {
 		expect(await lock({ threadId: 't' })).toBeNull()
 		await release?.()
 		expect(await lock({ threadId: 't' })).not.toBeNull()
+	})
+
+	test('should report the holding resourceId locally and across replicas via resourceOf', async () => {
+		const { redis } = fakeRedis()
+		const a = createThreadLock({ redis, logger: quiet })
+		const b = createThreadLock({ redis, logger: quiet })
+
+		expect(await a.resourceOf?.('t')).toBeNull()
+		const release = await a({ threadId: 't', resourceId: 'user-1' })
+
+		expect(await a.resourceOf?.('t')).toBe('user-1')
+		expect(await b.resourceOf?.('t')).toBe('user-1')
+
+		await release?.()
+		expect(await a.resourceOf?.('t')).toBeNull()
+		expect(await b.resourceOf?.('t')).toBeNull()
 	})
 })

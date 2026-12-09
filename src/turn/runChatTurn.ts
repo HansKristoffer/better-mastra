@@ -16,7 +16,7 @@ import {
 	type RequestContext
 } from '@mastra/core/request-context'
 import type { UIMessage, UIMessageChunk } from 'ai'
-import { once } from 'hanzio'
+import { isRecord, once } from 'hanzio'
 
 import {
 	ANSWER_COMPLETE_PART,
@@ -24,7 +24,7 @@ import {
 	toUserFacingMessage,
 	USER_MESSAGE_PART
 } from '../protocol/index.js'
-import type { TurnAbortReason } from '../resumable/index.js'
+import type { ThreadLock, TurnAbortReason } from '../resumable/index.js'
 import {
 	readStreamTextUsage,
 	type RunUsage,
@@ -209,6 +209,14 @@ export interface ChatTurnDeps<TAuth, TBody extends ChatTurnBody, TScope> {
 	gate?(scope: TScope, body: TBody): Promise<ChatRefusal | undefined>
 	/** One turn per thread: the release, or null when another turn holds it. */
 	lock?(threadKey: ThreadKey): Promise<(() => Promise<void>) | null>
+	/**
+	 * The resumable streams registry, when used: lets `runChatTurn` check
+	 * ownership of an in-flight first turn before the thread row is persisted,
+	 * refusing another resource with `not_found` rather than `turn_in_progress`.
+	 */
+	readonly resumable?: {
+		readonly resourceOf?: (threadKey: string) => Promise<string | null>
+	}
 	/** The usage limit, after the lock. */
 	admit?(scope: TScope): Promise<ChatRefusal | undefined>
 	/** Instructions, model and tools for this turn. */
@@ -261,15 +269,24 @@ export interface ChatTurnDeps<TAuth, TBody extends ChatTurnBody, TScope> {
 	}
 	/**
 	 * The built-in refusals the turn answers itself, in the app's codes: a
-	 * thread that is not the caller's (`forbidden`), a turn already running
-	 * (`turn_in_progress`) and the rest of `chatErrorCodes`. Each defaults to
-	 * the built-in code; `defineChatErrors(...).refusals` builds the map.
+	 * thread that is not the caller's (`not_found`), a caller without a scope
+	 * (`forbidden`), a turn already running (`turn_in_progress`) and the rest
+	 * of `chatErrorCodes`. Each defaults to the built-in code;
+	 * `defineChatErrors(...).refusals` builds the map.
 	 */
 	readonly refusals?: Partial<Record<ChatErrorCode, ChatRefusal>>
 	/** The only error text the client receives. */
 	readonly errorSentence?: string
 	/** The longest user message, in characters; a longer one is refused with `message_too_long`. Default 32,000. */
 	readonly maxMessageLength?: number
+	/**
+	 * URL prefixes allowed on client-supplied `file` parts on user messages
+	 * (e.g. `['attachment:']`, or `[attachmentUrls.prefix]`). Defaults to `[]`:
+	 * client-supplied `file`, `image`, `file-url`, `image-url`, `file-data`,
+	 * `image-data` and `reasoning-file` parts (on any message or inside tool
+	 * outputs) are refused with `invalid_request` unless explicitly allowed.
+	 */
+	readonly allowedFileUrlPrefixes?: readonly string[]
 	readonly sendReasoning?: boolean
 	readonly logger?: ChatTurnLogger
 	/**
@@ -366,9 +383,13 @@ async function admitAndRun<TAuth, TBody extends ChatTurnBody, TScope>(
 	const startedAt = now()
 	const elapsedMs = () => now() - startedAt
 	const { atStage, stageMs } = stageClock(now, request.signal)
-	const messages = readMessages(request.body, deps.maxMessageLength ?? 32_000)
+	const messages = readMessages(
+		request.body,
+		deps.maxMessageLength ?? 32_000,
+		deps.allowedFileUrlPrefixes ?? []
+	)
 
-	if (messages === 'system') return refusedWith(deps, 'invalid_request')
+	if (messages === 'invalid') return refusedWith(deps, 'invalid_request')
 	if (messages === 'too_long') return refusedWith(deps, 'message_too_long')
 
 	const scope = await atStage('scope', () => deps.resolveScope(request))
@@ -398,14 +419,43 @@ async function admitAndRun<TAuth, TBody extends ChatTurnBody, TScope>(
 
 	// A thread that exists must belong to the turn's resource; one that does not yet is the caller's to create.
 	if (thread && thread.resourceId !== threadKey.resourceId) {
-		return refusedWith(deps, 'forbidden')
+		return refusedWith(deps, 'not_found')
+	}
+
+	if (!thread && deps.resumable?.resourceOf) {
+		const activeResource = await atStage('thread', () =>
+			deps.resumable!.resourceOf!(threadKey.threadId)
+		)
+		if (activeResource !== null && activeResource !== threadKey.resourceId) {
+			return refusedWith(deps, 'not_found')
+		}
 	}
 
 	const lock = await atStage('thread_lock', async () =>
 		deps.lock ? deps.lock(threadKey) : async () => {}
 	)
 
-	if (!lock) return refusedWith(deps, 'turn_in_progress')
+	if (!lock) {
+		if (!thread) {
+			const lockResourceOf = (deps.lock as ThreadLock | undefined)?.resourceOf
+			const [recheckedThread, resumableResource, lockResource] = await atStage(
+				'thread',
+				() =>
+					Promise.all([
+						deps.memory.getThreadById({ threadId: threadKey.threadId }),
+						deps.resumable?.resourceOf?.(threadKey.threadId) ??
+							Promise.resolve(null),
+						lockResourceOf?.(threadKey.threadId) ?? Promise.resolve(null)
+					])
+			)
+			const owner =
+				recheckedThread?.resourceId ?? resumableResource ?? lockResource
+			if (owner !== null && owner !== threadKey.resourceId) {
+				return refusedWith(deps, 'not_found')
+			}
+		}
+		return refusedWith(deps, 'turn_in_progress')
+	}
 
 	const release = releaseOnce(lock, logger)
 
@@ -824,19 +874,177 @@ async function forgetAnswerAfter(
 	}
 }
 
+const DISALLOWED_PART_TYPES = new Set([
+	'file',
+	'image',
+	'file-url',
+	'image-url',
+	'file-data',
+	'image-data',
+	'reasoning-file'
+])
+
+const DISALLOWED_TOOL_CONTENT_TYPES = new Set([
+	'file',
+	'image',
+	'file-url',
+	'image-url',
+	'file-data',
+	'image-data',
+	'media',
+	'file-id',
+	'file-reference',
+	'image-file-id',
+	'image-reference',
+	'reasoning-file'
+])
+
+function isAllowedFileUrl(url: unknown, prefixes: readonly string[]): boolean {
+	return (
+		typeof url === 'string' &&
+		prefixes.some((prefix) => prefix.length > 0 && url.startsWith(prefix))
+	)
+}
+
+function hasDisallowedToolOutput(value: unknown, depth = 0): boolean {
+	if (depth > 4 || !isRecord(value)) return false
+
+	// Unwrap legacy sole-key `{ value }` envelopes as Mastra's normalizeToolOutput does.
+	const keys = Object.keys(value)
+	if (keys.length === 1 && keys[0] === 'value') {
+		return hasDisallowedToolOutput(value.value, depth + 1)
+	}
+
+	// AI SDK ToolResultOutput `{ type: 'content', value: [...] }`
+	if (value.type === 'content' && Array.isArray(value.value)) {
+		return value.value.some(
+			(item) =>
+				isRecord(item) &&
+				typeof item.type === 'string' &&
+				DISALLOWED_TOOL_CONTENT_TYPES.has(item.type)
+		)
+	}
+
+	// MCP-style `{ content: [...] }` tool results carrying media/file blocks
+	if (Array.isArray(value.content)) {
+		return value.content.some((item) => {
+			if (!isRecord(item) || typeof item.type !== 'string') return false
+			if (
+				item.type === 'file-url' ||
+				item.type === 'image-url' ||
+				item.type === 'file-data' ||
+				item.type === 'image-data' ||
+				item.type === 'media' ||
+				item.type === 'reasoning-file'
+			) {
+				return true
+			}
+			if (item.type === 'image' || item.type === 'file') {
+				return (
+					item.url !== undefined ||
+					item.data !== undefined ||
+					item.image !== undefined
+				)
+			}
+			return false
+		})
+	}
+
+	return false
+}
+
+function hasDisallowedPart(
+	role: string,
+	part: unknown,
+	allowedPrefixes: readonly string[]
+): boolean {
+	if (!isRecord(part) || typeof part.type !== 'string') return false
+
+	if (DISALLOWED_PART_TYPES.has(part.type)) {
+		if (
+			role === 'user' &&
+			part.type === 'file' &&
+			isAllowedFileUrl(part.url, allowedPrefixes) &&
+			part.data === undefined &&
+			part.image === undefined &&
+			part.providerReference === undefined
+		) {
+			return false
+		}
+		return true
+	}
+
+	if (
+		part.type === 'dynamic-tool' ||
+		part.type === 'tool-result' ||
+		part.type.startsWith('tool-')
+	) {
+		if (
+			hasDisallowedToolOutput(part.output) ||
+			hasDisallowedToolOutput(part.result)
+		) {
+			return true
+		}
+	}
+
+	return false
+}
+
+function hasDisallowedMessageMedia(
+	message: UIMessage,
+	allowedPrefixes: readonly string[]
+): boolean {
+	const raw = message as unknown as Record<string, unknown>
+	if (raw.experimental_attachments !== undefined) return true
+
+	if (raw.content !== undefined) {
+		if (Array.isArray(raw.content)) {
+			if (
+				raw.content.some((part) =>
+					hasDisallowedPart(message.role, part, allowedPrefixes)
+				)
+			) {
+				return true
+			}
+		} else if (isRecord(raw.content)) {
+			if (raw.content.experimental_attachments !== undefined) return true
+			if (
+				Array.isArray(raw.content.parts) &&
+				raw.content.parts.some((part) =>
+					hasDisallowedPart(message.role, part, allowedPrefixes)
+				)
+			) {
+				return true
+			}
+		}
+	}
+
+	return (message.parts ?? []).some((part) =>
+		hasDisallowedPart(message.role, part, allowedPrefixes)
+	)
+}
+
 /**
  * The messages the turn hands to Mastra, or why the body is refused: a system
- * message, which a client must never send, or a user message over the
- * maximum length. Observational memory's parts a client sent back are
- * dropped. A client tool's error reaches the model as Mastra's `error-text`
- * result.
+ * message, which a client must never send, a disallowed client-supplied media
+ * or file part, or a user message over the maximum length. Observational
+ * memory's parts a client sent back are dropped. A client tool's error reaches
+ * the model as Mastra's `error-text` result.
  */
 function readMessages(
 	body: ChatTurnBody,
-	maxMessageLength: number
-): UIMessage[] | 'system' | 'too_long' {
-	if (body.messages.some((message) => message.role === 'system'))
-		return 'system'
+	maxMessageLength: number,
+	allowedFileUrlPrefixes: readonly string[]
+): UIMessage[] | 'invalid' | 'too_long' {
+	if (
+		body.messages.some(
+			(message) =>
+				message.role === 'system' ||
+				hasDisallowedMessageMedia(message, allowedFileUrlPrefixes)
+		)
+	) {
+		return 'invalid'
+	}
 
 	const isTooLong = body.messages.some(
 		(message) =>

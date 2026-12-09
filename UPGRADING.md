@@ -14,6 +14,39 @@ bun pm ls --all | grep -E " (@mastra/core|zod|ai)@" | sed -E 's/^[^@a-z]*//' | s
 
 Each name must appear on one line. With npm, `npm ls @mastra/core zod ai` shows the same and which package pulled in a second copy. Fix a duplicate by moving your own dependency into the range in better-mastra's `peerDependencies`.
 
+## 0.15.0
+
+No export was removed or renamed, and no existing union requires new switch cases. Security-hardening changes tighten defaults on chat turns, the chat route, resumable streams and Studio.
+
+### Default behaviour changes
+
+- **`runChatTurn` refuses client-supplied file and image parts by default.** Any client-supplied `file`, `image`, `file-url`, `image-url`, `file-data`, `image-data` or `reasoning-file` part — on user messages, non-user messages, or nested inside tool-result content blocks — is now refused with `invalid_request` (400) unless its URL matches `allowedFileUrlPrefixes` (default `[]`). If you use `better-mastra/attachments`, pass your attachment URL prefix to `runChatTurn` so `prepare()` can continue resolving uploaded attachments into server-owned content:
+
+  ```ts
+  runChatTurn(request, {
+  	allowedFileUrlPrefixes: [attachmentUrls.prefix], // e.g. ['attachment:']
+  	// …
+  })
+  ```
+
+- **`runChatTurn` answers foreign thread access with `not_found` (404) instead of `forbidden` (403).** Existing threads owned by another resource, as well as in-flight first turns owned by another resource (checked via `resumable.resourceOf` and `createThreadLock`/`createChatCoordinator` lock metadata before returning `turn_in_progress`), now return `not_found` (404), matching `createChatRoute`'s `ownsThread` and `createThreadHandlers`. If you use a custom lock rather than `createThreadLock`/`createChatCoordinator`, pass `resumable` to `runChatTurn` as well. If your `defineChatErrors({ rename })` renamed `forbidden` to map foreign threads to an app code, rename `not_found` too.
+- **`createChatRoute` requires `Content-Type: application/json` on `POST {path}`.** Requests without an `application/json` media type (such as `text/plain` simple requests) now fail with HTTP `415` (`{ error: 'invalid_request' }`, or your renamed `invalid_request` code). Pass `isAllowedOrigin` on `createChatRoute` to enforce `Origin` checks across `POST {path}`, `GET {path}/:threadId/stream` and `POST {path}/:threadId/stop` (403 when rejected):
+
+  ```ts
+  createChatRoute({
+  	isAllowedOrigin: (origin) => origin !== undefined && allowedOrigins.has(origin),
+  	// …
+  })
+  ```
+
+- **`mountStudio` rejects non-loopback proxy headers and reads `c.env.server.requestIP`.** Requests carrying `X-Forwarded-For`, `X-Real-IP`, `CF-Connecting-IP` or `Forwarded` headers that do not strictly resolve to loopback addresses now receive `403`, closing local reverse-proxy tunnel bypasses regardless of whether the default or a custom `remoteAddress` is used.
+- **`ResumableStreams.stopByResource(resourceId)` is required.** Only a hand-written `ResumableStreams` (such as a test double) notices. Call `resumable.stopByResource(resourceId)` to abort every active turn belonging to a resource across all replicas.
+
+### Check afterwards
+
+- If your chat supports attachments, send an uploaded attachment and confirm it still reaches `prepare()` and resolves normally while raw `http(s):` and `data:` file parts are rejected with `400`.
+- Confirm a `POST` to the chat route with `Content-Type: text/plain` answers `415`, and that any tests asserting `403` for another user's thread expect `404 not_found`.
+
 ## 0.14.0
 
 A cleanup release: unused exports and options are gone, and each subpath's `index.ts` now lists what it exports, so internal helpers no longer leak. No union gained a value. Nothing to wire. If your code uses none of the names below, upgrading needs no change; run your typecheck, which finds every one that is left.

@@ -142,4 +142,65 @@ describe.skipIf(!url)('real Redis', () => {
 		expect(await redis.eval(CLAIM_SCRIPT, [key], ['new-token', 5000])).toBe(1)
 		await redis.eval(RELEASE_SCRIPT, [key], ['new-token', 0])
 	})
+
+	test('createChatCoordinator: cross-replica stopByResource and pre-stream lock ownership', async () => {
+		const keyPrefix = `coordinator-stop-res:${crypto.randomUUID()}:`
+		const owner = createChatCoordinator({
+			redis: bunRedis(ownerClient),
+			keyPrefix
+		})
+		const other = createChatCoordinator({
+			redis: bunRedis(readerClient),
+			keyPrefix
+		})
+
+		// Pre-stream lock records resourceId before resumable.start(), and deletes cleanly on release if no stream started
+		const preRelease = await owner.lock({
+			threadId: 'pre-t',
+			resourceId: 'user-pre'
+		})
+		expect(await other.resumable.resourceOf?.('pre-t')).toBe('user-pre')
+		expect(await other.lock.resourceOf?.('pre-t')).toBe('user-pre')
+		await preRelease?.()
+		expect(await ownerClient.get(`${keyPrefix}turn:pre-t`)).toBeNull()
+
+		// Cross-replica stopByResource aborts all active turns for user-1 and leaves user-2 running
+		const r1 = await owner.lock({ threadId: 't1', resourceId: 'user-1' })
+		const r2 = await owner.lock({ threadId: 't2', resourceId: 'user-1' })
+		const rOther = await owner.lock({ threadId: 't3', resourceId: 'user-2' })
+
+		const t1 = source()
+		const t2 = source()
+		const tOther = source()
+		const s1 = await owner.resumable.start({
+			threadKey: 't1',
+			resourceId: 'user-1',
+			...t1
+		})
+		const s2 = await owner.resumable.start({
+			threadKey: 't2',
+			resourceId: 'user-1',
+			...t2
+		})
+		const sOther = await owner.resumable.start({
+			threadKey: 't3',
+			resourceId: 'user-2',
+			...tOther
+		})
+		await Bun.sleep(50)
+
+		expect(await other.resumable.stopByResource('user-1')).toBe(2)
+		const [c1, c2] = await Promise.all([
+			Array.fromAsync(s1),
+			Array.fromAsync(s2)
+		])
+		expect(c1.at(-1)?.type).toBe('abort')
+		expect(c2.at(-1)?.type).toBe('abort')
+		expect(tOther.abort.signal.aborted).toBe(false)
+
+		tOther.abort.abort('stop')
+		await Array.fromAsync(sOther)
+		await Promise.all([r1?.(), r2?.(), rOther?.()])
+		await Promise.all([owner.close(), other.close()])
+	})
 })

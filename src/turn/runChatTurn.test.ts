@@ -7,7 +7,11 @@ import {
 	REPLY_SUGGESTIONS_PART,
 	USER_MESSAGE_PART
 } from '../protocol/index.js'
-import { createResumableStreams } from '../resumable/index.js'
+import {
+	createChatCoordinator,
+	createResumableStreams,
+	createThreadLock
+} from '../resumable/index.js'
 import { asStepModel } from './agent.js'
 import {
 	classifyTurnChanges,
@@ -434,7 +438,7 @@ describe('runChatTurn', () => {
 		// Given an app that calls a thread of someone else `workspace_forbidden`
 		const errors = defineChatErrors({
 			codes: { workspace_forbidden: 403 },
-			rename: { forbidden: 'workspace_forbidden' }
+			rename: { not_found: 'workspace_forbidden' }
 		})
 		const harness = createHarness({ overrides: { refusals: errors.refusals } })
 		await harness.memory.createThread({
@@ -545,7 +549,7 @@ describe('runChatTurn', () => {
 			expect(harness.held.size).toBe(0)
 		})
 
-		test("should refuse a thread of another caller's resource", async () => {
+		test("should refuse a thread of another caller's resource with not_found", async () => {
 			const harness = createHarness()
 			await harness.memory.createThread({
 				threadId: harness.threadKey.threadId,
@@ -554,7 +558,402 @@ describe('runChatTurn', () => {
 
 			const result = await harness.run({ messages: [userMessage('Mad?')] })
 
-			expect(result).toMatchObject({ kind: 'refused', code: 'forbidden' })
+			expect(result).toMatchObject({
+				kind: 'refused',
+				code: 'not_found',
+				status: 404
+			})
+		})
+
+		test('should refuse an in-flight first turn owned by another resource with not_found, not turn_in_progress', async () => {
+			// 1. Detected via `resumable.resourceOf` before lock contention
+			const resumable = createResumableStreams({ drainTimeoutMs: 10 })
+			const harnessWithResumable = createHarness({
+				overrides: { resumable }
+			})
+			const threadId = harnessWithResumable.threadKey.threadId
+			let closeOther!: () => void
+			const otherStream = new ReadableStream({
+				start(controller) {
+					closeOther = () => controller.close()
+				}
+			})
+			await resumable.start({
+				threadKey: threadId,
+				resourceId: 'someone-else',
+				stream: otherStream,
+				abort: new AbortController()
+			})
+			harnessWithResumable.held.add(threadId)
+
+			expect(
+				await harnessWithResumable.run({ messages: [userMessage('Mad?')] })
+			).toMatchObject({
+				kind: 'refused',
+				code: 'not_found',
+				status: 404
+			})
+			closeOther()
+			await resumable.close()
+
+			// 2. Detected via `createChatCoordinator().lock` even before `resumable.start()` and without `deps.resumable`
+			const coordinator = createChatCoordinator()
+			const harnessWithCoordinator = createHarness({
+				overrides: { lock: coordinator.lock }
+			})
+			const releaseOther = await coordinator.lock({
+				threadId: harnessWithCoordinator.threadKey.threadId,
+				resourceId: 'someone-else'
+			})
+			expect(releaseOther).not.toBeNull()
+
+			expect(
+				await harnessWithCoordinator.run({ messages: [userMessage('Mad?')] })
+			).toMatchObject({
+				kind: 'refused',
+				code: 'not_found',
+				status: 404
+			})
+			await releaseOther?.()
+
+			// 3. Same resource hitting its own busy first turn still gets `turn_in_progress` (409)
+			const lock = createThreadLock()
+			const harnessOwn = createHarness({ overrides: { lock } })
+			const releaseOwn = await lock(harnessOwn.threadKey)
+
+			expect(
+				await harnessOwn.run({ messages: [userMessage('Mad?')] })
+			).toMatchObject({
+				kind: 'refused',
+				code: 'turn_in_progress',
+				status: 409
+			})
+			await releaseOwn?.()
+			await coordinator.close()
+		})
+
+		test('should refuse client-supplied file, image, data URL and tool-output media parts by default', async () => {
+			const disallowedMessages: UIMessage[] = [
+				{
+					id: 'u-http',
+					role: 'user',
+					parts: [
+						{
+							type: 'file',
+							mediaType: 'text/plain',
+							url: 'http://169.254.169.254/latest/meta-data/'
+						}
+					]
+				},
+				{
+					id: 'u-https',
+					role: 'user',
+					parts: [
+						{
+							type: 'file',
+							mediaType: 'image/png',
+							url: 'https://internal.local/secret.png'
+						}
+					]
+				},
+				{
+					id: 'u-data',
+					role: 'user',
+					parts: [
+						{
+							type: 'file',
+							mediaType: 'text/plain',
+							url: `data:text/plain;base64,${'A'.repeat(1000)}`
+						}
+					]
+				},
+				{
+					id: 'u-attachment-unlisted',
+					role: 'user',
+					parts: [
+						{
+							type: 'file',
+							mediaType: 'application/pdf',
+							url: 'attachment:doc-1'
+						}
+					]
+				},
+				{
+					id: 'u-image',
+					role: 'user',
+					parts: [
+						{
+							type: 'image',
+							image: 'http://127.0.0.1:8080/admin'
+						} as unknown as UIMessage['parts'][number]
+					]
+				},
+				{
+					id: 'u-file-url',
+					role: 'user',
+					parts: [
+						{
+							type: 'file-url',
+							url: 'http://127.0.0.1:8080/admin'
+						} as unknown as UIMessage['parts'][number]
+					]
+				},
+				{
+					id: 'u-reasoning-file',
+					role: 'user',
+					parts: [
+						{
+							type: 'reasoning-file',
+							mediaType: 'image/png',
+							url: 'http://127.0.0.1:8080/admin'
+						} as unknown as UIMessage['parts'][number]
+					]
+				},
+				{
+					id: 'a-file',
+					role: 'assistant',
+					parts: [
+						{
+							type: 'file',
+							mediaType: 'text/plain',
+							url: 'http://169.254.169.254/'
+						}
+					]
+				},
+				{
+					id: 'a-tool-content-file-url',
+					role: 'assistant',
+					parts: [
+						{
+							type: 'tool-lookup',
+							toolCallId: 'c1',
+							state: 'output-available',
+							input: {},
+							output: {
+								type: 'content',
+								value: [
+									{
+										type: 'file-url',
+										url: 'http://169.254.169.254/latest/meta-data/'
+									}
+								]
+							}
+						} as unknown as UIMessage['parts'][number]
+					]
+				},
+				{
+					id: 'a-tool-content-image-url',
+					role: 'assistant',
+					parts: [
+						{
+							type: 'dynamic-tool',
+							toolName: 'lookup',
+							toolCallId: 'c2',
+							state: 'output-available',
+							input: {},
+							output: {
+								value: {
+									type: 'content',
+									value: [
+										{
+											type: 'image-url',
+											url: 'http://127.0.0.1:9000/secret.png'
+										}
+									]
+								}
+							}
+						} as unknown as UIMessage['parts'][number]
+					]
+				},
+				{
+					id: 'a-tool-mcp-image',
+					role: 'assistant',
+					parts: [
+						{
+							type: 'tool-lookup',
+							toolCallId: 'c3',
+							state: 'output-available',
+							input: {},
+							output: {
+								content: [
+									{
+										type: 'image',
+										data: 'AAAA',
+										mimeType: 'image/png'
+									}
+								]
+							}
+						} as unknown as UIMessage['parts'][number]
+					]
+				},
+				{
+					id: 'u-legacy-attachments',
+					role: 'user',
+					parts: [{ type: 'text', text: 'Hi' }],
+					experimental_attachments: [
+						{
+							url: 'http://169.254.169.254/',
+							contentType: 'text/plain'
+						}
+					]
+				} as unknown as UIMessage
+			]
+
+			for (const message of disallowedMessages) {
+				let prepared = 0
+				const harness = createHarness()
+				const basePrepare = harness.deps.prepare
+				harness.deps.prepare = (input) => {
+					prepared += 1
+					return basePrepare(input)
+				}
+
+				const result = await harness.run({ messages: [message] })
+				expect(result).toMatchObject({
+					kind: 'refused',
+					code: 'invalid_request',
+					status: 400
+				})
+				expect(prepared).toBe(0)
+			}
+		})
+
+		test('should allow explicitly allowlisted user file URL prefixes for prepare() to resolve and still reject non-user or forged fields', async () => {
+			const seenInPrepare: (readonly UIMessage[])[] = []
+			const harness = createHarness({
+				replies: [textReply('Read it.')],
+				overrides: {
+					allowedFileUrlPrefixes: ['', 'attachment:']
+				}
+			})
+			const basePrepare = harness.deps.prepare
+			harness.deps.prepare = async (input) => {
+				seenInPrepare.push(input.messages)
+				const prepared = await basePrepare(input)
+				// Simulate server-owned resolution of `attachment:` parts into text parts
+				return {
+					...prepared,
+					messages: input.messages.map((message) => ({
+						...message,
+						parts: message.parts.map((part) =>
+							part.type === 'file'
+								? { type: 'text' as const, text: `[Resolved ${part.url}]` }
+								: part
+						)
+					}))
+				}
+			}
+
+			// Allowed user attachment passes to prepare() and resolves cleanly
+			const ok = await harness.run({
+				messages: [
+					{
+						id: 'u-ok',
+						role: 'user',
+						parts: [
+							{ type: 'text', text: 'Summarize this' },
+							{
+								type: 'file',
+								mediaType: 'application/pdf',
+								filename: 'plan.pdf',
+								url: 'attachment:doc-1'
+							}
+						]
+					}
+				]
+			})
+			expect(ok.kind).toBe('stream')
+			await readTurn(ok)
+			expect(seenInPrepare[0]?.[0]?.parts).toContainEqual(
+				expect.objectContaining({ type: 'file', url: 'attachment:doc-1' })
+			)
+			expect(JSON.stringify(harness.model.doStreamCalls[0]?.prompt)).toContain(
+				'[Resolved attachment:doc-1]'
+			)
+
+			// Empty prefix in allowlist does NOT allow arbitrary URLs
+			expect(
+				await harness.run({
+					messages: [
+						{
+							id: 'u-http',
+							role: 'user',
+							parts: [
+								{
+									type: 'file',
+									mediaType: 'text/plain',
+									url: 'http://169.254.169.254/'
+								}
+							]
+						}
+					]
+				})
+			).toMatchObject({ kind: 'refused', code: 'invalid_request', status: 400 })
+
+			// Assistant message with attachment: prefix is still refused
+			expect(
+				await harness.run({
+					messages: [
+						userMessage('Hi'),
+						{
+							id: 'a-attach',
+							role: 'assistant',
+							parts: [
+								{
+									type: 'file',
+									mediaType: 'application/pdf',
+									url: 'attachment:doc-1'
+								}
+							]
+						}
+					]
+				})
+			).toMatchObject({ kind: 'refused', code: 'invalid_request', status: 400 })
+
+			// User file part smuggling raw `data` alongside an allowlisted `url` is refused
+			expect(
+				await harness.run({
+					messages: [
+						{
+							id: 'u-smuggle',
+							role: 'user',
+							parts: [
+								{
+									type: 'file',
+									mediaType: 'text/plain',
+									url: 'attachment:doc-1',
+									data: 'http://169.254.169.254/'
+								} as unknown as UIMessage['parts'][number]
+							]
+						}
+					]
+				})
+			).toMatchObject({ kind: 'refused', code: 'invalid_request', status: 400 })
+
+			// Plain JSON tool outputs that happen to contain `{ type: 'file', path: ... }` or text content blocks remain allowed
+			const jsonToolHarness = createHarness({
+				replies: [textReply('All good.')]
+			})
+			const allowedToolOutput = await jsonToolHarness.run({
+				messages: [
+					userMessage('List files'),
+					{
+						id: 'a-ok-tool',
+						role: 'assistant',
+						parts: [
+							{
+								type: 'tool-listFiles',
+								toolCallId: 'c-ok',
+								state: 'output-available',
+								input: {},
+								output: { type: 'file', path: 'notes.md' }
+							} as unknown as UIMessage['parts'][number]
+						]
+					}
+				]
+			})
+			expect(allowedToolOutput.kind).toBe('stream')
+			await readTurn(allowedToolOutput)
 		})
 
 		test('should answer temporarily_unavailable and release the lock when preparation fails', async () => {

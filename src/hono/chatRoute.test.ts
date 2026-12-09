@@ -28,6 +28,10 @@ function appWith(options: {
 	readonly resumable?: ResumableStreams
 	readonly seen?: ChatTurnRequest<string, ChatTurnBody>[]
 	readonly refusals?: ChatRouteOptions<string, ChatTurnBody>['refusals']
+	readonly isAllowedOrigin?: ChatRouteOptions<
+		string,
+		ChatTurnBody
+	>['isAllowedOrigin']
 }) {
 	return new Hono().route(
 		'/',
@@ -42,6 +46,9 @@ function appWith(options: {
 					: { kind: 'stream', threadKey: THREAD, stream: answer() }
 			},
 			...(options.refusals && { refusals: options.refusals }),
+			...(options.isAllowedOrigin && {
+				isAllowedOrigin: options.isAllowedOrigin
+			}),
 			...(options.resumable && {
 				resumable: options.resumable,
 				ownsThread: async (threadId, auth) =>
@@ -60,6 +67,7 @@ const resumableWith = (
 	start: async ({ stream }) => stream,
 	reconnect: async () => null,
 	stop: async () => false,
+	stopByResource: async () => 0,
 	close: async () => {},
 	...overrides
 })
@@ -235,6 +243,7 @@ describe('createChatRoute', () => {
 			},
 			reconnect: async () => null,
 			stop: async () => false,
+			stopByResource: async () => 0,
 			close: async () => {}
 		}
 		const app = new Hono().route(
@@ -349,5 +358,143 @@ describe('createChatRoute', () => {
 			401,
 			{ error: 'unauthenticated' }
 		])
+	})
+
+	test('should require application/json Content-Type on POST {path} and reject simple-request media types with 415', async () => {
+		const seen: ChatTurnRequest<string, ChatTurnBody>[] = []
+		const app = appWith({ seen })
+		const body = JSON.stringify({ messages: [MESSAGE] })
+
+		const textPlain = await app.request(
+			new Request('http://test/chat', {
+				method: 'POST',
+				headers: { authorization: 'user', 'content-type': 'text/plain' },
+				body
+			})
+		)
+		const formEncoded = await app.request(
+			new Request('http://test/chat', {
+				method: 'POST',
+				headers: {
+					authorization: 'user',
+					'content-type': 'application/x-www-form-urlencoded'
+				},
+				body
+			})
+		)
+		const missingContentType = await app.request(
+			new Request('http://test/chat', {
+				method: 'POST',
+				headers: { authorization: 'user' },
+				body
+			})
+		)
+		const withCharset = await app.request(
+			new Request('http://test/chat', {
+				method: 'POST',
+				headers: {
+					authorization: 'user',
+					'content-type': 'Application/JSON; charset=utf-8'
+				},
+				body
+			})
+		)
+
+		expect([textPlain.status, await textPlain.json()]).toEqual([
+			415,
+			{ error: 'invalid_request' }
+		])
+		expect(formEncoded.status).toBe(415)
+		expect(missingContentType.status).toBe(415)
+		expect(withCharset.status).toBe(200)
+		expect(seen).toHaveLength(1)
+	})
+
+	test('should enforce isAllowedOrigin across POST, reconnect and stop routes', async () => {
+		const seen: ChatTurnRequest<string, ChatTurnBody>[] = []
+		const stopped: string[] = []
+		const reconnected: string[] = []
+		const resumable = resumableWith({
+			reconnect: async (threadKey) => {
+				reconnected.push(threadKey)
+				return answer()
+			},
+			stop: async (threadKey) => {
+				stopped.push(threadKey)
+				return true
+			}
+		})
+		const app = appWith({
+			resumable,
+			seen,
+			isAllowedOrigin: (origin) => origin === 'https://app.example.com'
+		})
+
+		const evilHeaders = {
+			authorization: 'user',
+			origin: 'https://evil.example',
+			'content-type': 'application/json'
+		}
+		const goodHeaders = {
+			authorization: 'user',
+			origin: 'https://app.example.com',
+			'content-type': 'application/json'
+		}
+
+		// Disallowed and missing Origin are rejected with 403 on all three routes
+		for (const headers of [
+			evilHeaders,
+			{ authorization: 'user', 'content-type': 'application/json' }
+		]) {
+			const postRes = await app.request(
+				new Request('http://test/chat', {
+					method: 'POST',
+					headers,
+					body: JSON.stringify({ messages: [MESSAGE] })
+				})
+			)
+			const streamRes = await app.request('/chat/thread-1/stream', { headers })
+			const stopRes = await app.request('/chat/thread-1/stop', {
+				method: 'POST',
+				headers
+			})
+
+			expect([postRes.status, await postRes.json()]).toEqual([
+				403,
+				{ error: 'forbidden' }
+			])
+			expect([streamRes.status, await streamRes.json()]).toEqual([
+				403,
+				{ error: 'forbidden' }
+			])
+			expect([stopRes.status, await stopRes.json()]).toEqual([
+				403,
+				{ error: 'forbidden' }
+			])
+		}
+		expect(seen).toHaveLength(0)
+		expect(reconnected).toEqual([])
+		expect(stopped).toEqual([])
+
+		// Allowed Origin succeeds on all three routes
+		const okPost = await app.request(
+			new Request('http://test/chat', {
+				method: 'POST',
+				headers: goodHeaders,
+				body: JSON.stringify({ messages: [MESSAGE] })
+			})
+		)
+		const okStream = await app.request('/chat/thread-1/stream', {
+			headers: goodHeaders
+		})
+		const okStop = await app.request('/chat/thread-1/stop', {
+			method: 'POST',
+			headers: goodHeaders
+		})
+
+		expect(okPost.status).toBe(200)
+		expect(okStream.status).toBe(200)
+		expect(okStop.status).toBe(200)
+		expect(await okStop.json()).toEqual({ stopped: true })
 	})
 })

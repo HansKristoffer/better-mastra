@@ -6,10 +6,13 @@ import {
 	COMMAND_TIMEOUT_MS,
 	consoleLogger,
 	noRedis,
+	REGISTER_RESOURCE_STREAM_SCRIPT,
 	type ResumableLogger,
 	type ResumableRedis,
 	type StreamEntry,
-	softRedis
+	softRedis,
+	TAKE_RESOURCE_STREAMS_SCRIPT,
+	UNREGISTER_RESOURCE_STREAM_SCRIPT
 } from './redis.js'
 
 export {
@@ -60,6 +63,8 @@ export interface ResumableStreams {
 	): Promise<ReadableStream<UIMessageChunk> | null>
 	/** Aborts the turn wherever it runs. `true` when a stop was delivered. */
 	stop(threadKey: string): Promise<boolean>
+	/** Aborts every active turn belonging to `resourceId`, locally and across replicas. Returns how many were stopped. */
+	stopByResource(resourceId: string): Promise<number>
 	/** Returns the recorded `resourceId` of an active/in-grace stream for `threadKey`, or `null` if unknown. */
 	resourceOf?(threadKey: string): Promise<string | null>
 	/** Waits for active turns (up to `drainTimeoutMs`), then releases timers and connections. */
@@ -186,6 +191,7 @@ interface LiveRun {
 	/** Flushes `pending` on the leading edge, then at most once per `SPILL_FLUSH_MS`. */
 	scheduleFlush: (() => void) & { cancel(): void }
 	renewTimer?: ReturnType<typeof setInterval>
+	resourceRenewTimer?: ReturnType<typeof setInterval>
 	spillTimer?: ReturnType<typeof setInterval>
 	evictTimer?: ReturnType<typeof setTimeout>
 	finished: Promise<void>
@@ -354,6 +360,7 @@ export function createResumableStreams(
 		keyPrefix = 'resumable:',
 		logger = consoleLogger
 	} = options
+	const hasRedis = options.redis !== undefined
 	const replicaId = crypto.randomUUID()
 	/** The thread's current run, by thread key. */
 	const runs = new Map<string, LiveRun>()
@@ -364,6 +371,8 @@ export function createResumableStreams(
 	const readers = new Set<BlockingReader>()
 	const controlChannel = (owner: string) => `${keyPrefix}ctl:${owner}`
 	const spillKey = (streamId: string) => `${keyPrefix}spill:${streamId}`
+	const resourceKey = (resourceId: string) => `${keyPrefix}res:${resourceId}`
+	const resourceEntryTtlMs = Math.max(locatorTtlMs * 2, 60_000)
 	const spillTtlSeconds = Math.ceil(GRACE_MS / 1000) + SPILL_TTL_SECONDS
 	let unsubscribe: Promise<(() => Promise<void>) | undefined> | undefined
 	let closed = false
@@ -533,6 +542,17 @@ export function createResumableStreams(
 		sealBuffer(run.chunks)
 		run.scheduleFlush.cancel()
 		clearInterval(run.renewTimer)
+		clearInterval(run.resourceRenewTimer)
+		if (hasRedis && run.resourceId) {
+			void soft(
+				'eval',
+				redis.eval(
+					UNREGISTER_RESOURCE_STREAM_SCRIPT,
+					[resourceKey(run.resourceId)],
+					[run.streamId]
+				)
+			)
+		}
 		flush(run)
 		for (const listener of [...run.listeners]) {
 			try {
@@ -982,6 +1002,27 @@ export function createResumableStreams(
 			void ensureSubscribed().then(async (subscribed) => {
 				// Guard against a newer turn superseding this one while subscribing.
 				if (!subscribed || runs.get(threadKey) !== run) return
+				if (hasRedis && resourceId && !run.done) {
+					const registerResource = () =>
+						soft(
+							'eval',
+							redis.eval(
+								REGISTER_RESOURCE_STREAM_SCRIPT,
+								[resourceKey(resourceId)],
+								[
+									run.streamId,
+									`${replicaId}|${Date.now() + resourceEntryTtlMs}`,
+									resourceEntryTtlMs
+								]
+							)
+						)
+					void registerResource()
+					run.resourceRenewTimer = setInterval(
+						() => void registerResource(),
+						resourceEntryTtlMs / 3
+					)
+					run.resourceRenewTimer.unref?.()
+				}
 				const replaced = await soft(
 					'set',
 					locatorStore.write(
@@ -991,8 +1032,10 @@ export function createResumableStreams(
 					)
 				)
 				// A turn the thread ran on another replica would keep running there, unreachable.
-				const before = typeof replaced === 'string' && parse<Locator>(replaced)
-				if (!before || before.owner === replicaId) return
+				const before =
+					typeof replaced === 'string' ? parse<Locator>(replaced) : null
+				if (!before?.owner || !before.streamId || before.owner === replicaId)
+					return
 				const abortControl: Control = {
 					type: 'abort',
 					streamId: before.streamId,
@@ -1029,7 +1072,8 @@ export function createResumableStreams(
 			// A finished turn in grace is only current if no newer turn took the thread.
 			if (run && (!locator || locator.streamId === run.streamId))
 				return local(run, signal)
-			if (!locator || locator.owner === replicaId) return null
+			if (!locator?.owner || !locator.streamId || locator.owner === replicaId)
+				return null
 			return remote(threadKey, locator, signal)
 		},
 
@@ -1042,7 +1086,8 @@ export function createResumableStreams(
 			const locator = parse<Locator>(
 				await soft('get', locatorStore.read(threadKey))
 			)
-			if (!locator || locator.owner === replicaId) return false
+			if (!locator?.owner || !locator.streamId || locator.owner === replicaId)
+				return false
 			const abortControl: Control = {
 				type: 'abort',
 				streamId: locator.streamId,
@@ -1052,6 +1097,59 @@ export function createResumableStreams(
 				.publish(controlChannel(locator.owner), JSON.stringify(abortControl))
 				.then(() => true)
 			return (await soft('publish', sent)) ?? false
+		},
+
+		async stopByResource(resourceId) {
+			if (!resourceId) return 0
+			const stopped = new Set<string>()
+			for (const run of streams.values()) {
+				if (!run.done && run.resourceId === resourceId) {
+					run.abort.abort('stop' satisfies TurnAbortReason)
+					stopped.add(run.streamId)
+				}
+			}
+			if (!hasRedis) return stopped.size
+
+			const raw = await soft(
+				'eval',
+				redis.eval(
+					TAKE_RESOURCE_STREAMS_SCRIPT,
+					[resourceKey(resourceId)],
+					[Date.now()]
+				)
+			)
+			if (!Array.isArray(raw)) return stopped.size
+
+			const publishes: Promise<void>[] = []
+			for (let i = 0; i + 1 < raw.length; i += 2) {
+				const streamId = raw[i]
+				const owner = raw[i + 1]
+				if (
+					typeof streamId !== 'string' ||
+					typeof owner !== 'string' ||
+					stopped.has(streamId) ||
+					owner === replicaId
+				) {
+					continue
+				}
+				const abortControl: Control = {
+					type: 'abort',
+					streamId,
+					reason: 'stop'
+				}
+				publishes.push(
+					soft(
+						'publish',
+						redis
+							.publish(controlChannel(owner), JSON.stringify(abortControl))
+							.then(() => {
+								stopped.add(streamId)
+							})
+					).then(() => undefined)
+				)
+			}
+			await Promise.all(publishes)
+			return stopped.size
 		},
 
 		async resourceOf(threadKey) {
@@ -1070,6 +1168,8 @@ export function createResumableStreams(
 			await withTimeout(Promise.all(active), drainTimeoutMs).catch(() => {})
 			for (const run of streams.values()) {
 				if (!run.done) run.abort.abort('shutdown' satisfies TurnAbortReason)
+				clearInterval(run.renewTimer)
+				clearInterval(run.resourceRenewTimer)
 				clearTimeout(run.evictTimer)
 				clearInterval(run.spillTimer)
 			}
@@ -1111,7 +1211,7 @@ export function createChatCoordinator(
 		...rest
 	} = options
 	const lockPrefix = `${keyPrefix}turn:`
-	const { lock, tokenOf } = createLock({
+	const { lock, tokenOf, resourceOf } = createLock({
 		redis,
 		keyPrefix: lockPrefix,
 		ttlMs: rest.locatorTtlMs ?? 30_000,
@@ -1119,7 +1219,7 @@ export function createChatCoordinator(
 		label: 'chat coordinator',
 		logger
 	})
-	const resumable = createResumableStreams({
+	const baseResumable = createResumableStreams({
 		...rest,
 		keyPrefix,
 		logger,
@@ -1128,6 +1228,20 @@ export function createChatCoordinator(
 			locator: lockLocator(redis, lockPrefix, tokenOf)
 		})
 	})
+	const resumable: ResumableStreams = {
+		get draining() {
+			return baseResumable.draining
+		},
+		start: (input) => baseResumable.start(input),
+		reconnect: (threadKey, signal) =>
+			baseResumable.reconnect(threadKey, signal),
+		stop: (threadKey) => baseResumable.stop(threadKey),
+		stopByResource: (resourceId) => baseResumable.stopByResource(resourceId),
+		resourceOf: async (threadKey) =>
+			(await baseResumable.resourceOf?.(threadKey)) ??
+			(await resourceOf(threadKey)),
+		close: () => baseResumable.close()
+	}
 	return { lock, resumable, close: () => resumable.close() }
 }
 

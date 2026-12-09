@@ -52,11 +52,9 @@ export interface MountStudioOptions {
 const AGENT_RUN_ROUTE =
 	/\/api\/agents\/([^/]+)\/(stream|generate|send-message|queue-message)/
 
-const LOOPBACK_ADDRESSES: ReadonlySet<string> = new Set([
-	'127.0.0.1',
-	'::1',
-	'::ffff:127.0.0.1'
-])
+const STRICT_OCTET = /^(0|[1-9][0-9]{0,2})$/
+const STRICT_PORT = /^[1-9][0-9]{0,4}$/
+const STRICT_HEX_GROUP = /^[0-9a-f]{1,4}$/
 
 /** The part of a message route's body that holds Studio's form. */
 interface StudioMessageBody {
@@ -88,7 +86,11 @@ export async function mountStudio<E extends Env>(
 	studio.use('*', async (c, next) => {
 		const address = remoteAddress(c)
 
-		if (address === undefined || !LOOPBACK_ADDRESSES.has(address)) {
+		if (
+			address === undefined ||
+			!isLoopbackAddress(address) ||
+			!hasOnlyLoopbackProxyHeaders(c.req.raw.headers)
+		) {
 			return c.json(
 				{ error: 'Studio answers only requests from this machine.' },
 				403
@@ -183,9 +185,263 @@ async function readStudioForm(c: Context): Promise<Record<string, unknown>> {
 	}
 }
 
-function bunRemoteAddress(c: Context): string | undefined {
-	const server = c.env as
-		{ requestIP?: (request: Request) => { address: string } | null } | undefined
+interface BunRequestIpSource {
+	requestIP?(request: Request): { address: string } | null
+}
 
-	return server?.requestIP?.(c.req.raw)?.address
+function bunRemoteAddress(c: Context): string | undefined {
+	const env = c.env as
+		(BunRequestIpSource & { readonly server?: BunRequestIpSource }) | undefined
+	const source =
+		typeof env?.requestIP === 'function'
+			? env
+			: typeof env?.server?.requestIP === 'function'
+				? env.server
+				: undefined
+
+	return source?.requestIP?.(c.req.raw)?.address
+}
+
+function isValidPort(port: string): boolean {
+	if (!STRICT_PORT.test(port)) return false
+	const parsed = Number(port)
+	return parsed >= 1 && parsed <= 65_535
+}
+
+function parseIpv4(ip: string): [number, number, number, number] | null {
+	const parts = ip.split('.')
+	if (parts.length !== 4) return null
+
+	const octets: number[] = []
+	for (const part of parts) {
+		if (!STRICT_OCTET.test(part)) return null
+		const n = Number(part)
+		if (n < 0 || n > 255) return null
+		octets.push(n)
+	}
+	return octets as [number, number, number, number]
+}
+
+function isLoopbackIpv4(ip: string): boolean {
+	const octets = parseIpv4(ip)
+	return octets !== null && octets[0] === 127
+}
+
+function parseIpv6Side(
+	side: string,
+	allowTrailingIpv4: boolean
+): number[] | null {
+	if (side === '') return []
+	const tokens = side.split(':')
+	const groups: number[] = []
+
+	for (let i = 0; i < tokens.length; i += 1) {
+		const token = tokens[i]
+		if (token === undefined || token === '') return null
+
+		if (token.includes('.')) {
+			if (!allowTrailingIpv4 || i !== tokens.length - 1) return null
+			const octets = parseIpv4(token)
+			if (!octets) return null
+			groups.push((octets[0] << 8) | octets[1], (octets[2] << 8) | octets[3])
+		} else {
+			if (!STRICT_HEX_GROUP.test(token)) return null
+			groups.push(Number.parseInt(token, 16))
+		}
+	}
+
+	return groups
+}
+
+function parseIpv6(ip: string): number[] | null {
+	if (ip === '' || ip.includes('%')) return null
+	const halves = ip.split('::')
+	if (halves.length > 2) return null
+
+	if (halves.length === 1) {
+		const groups = parseIpv6Side(halves[0]!, true)
+		return groups && groups.length === 8 ? groups : null
+	}
+
+	const left = parseIpv6Side(halves[0]!, false)
+	const right = parseIpv6Side(halves[1]!, true)
+	if (!left || !right || left.length + right.length >= 8) return null
+
+	const missing = 8 - left.length - right.length
+	return [...left, ...new Array<number>(missing).fill(0), ...right]
+}
+
+function isLoopbackIpv6(ip: string): boolean {
+	const groups = parseIpv6(ip)
+	if (!groups) return false
+
+	// ::1
+	if (
+		groups[0] === 0 &&
+		groups[1] === 0 &&
+		groups[2] === 0 &&
+		groups[3] === 0 &&
+		groups[4] === 0 &&
+		groups[5] === 0 &&
+		groups[6] === 0 &&
+		groups[7] === 1
+	) {
+		return true
+	}
+
+	// ::ffff:127.0.0.0/104
+	return (
+		groups[0] === 0 &&
+		groups[1] === 0 &&
+		groups[2] === 0 &&
+		groups[3] === 0 &&
+		groups[4] === 0 &&
+		groups[5] === 0xffff &&
+		groups[6]! >> 8 === 127
+	)
+}
+
+function isLoopbackAddress(raw: string): boolean {
+	const value = raw.trim().toLowerCase()
+	if (value === '') return false
+
+	if (value.startsWith('[')) {
+		const close = value.indexOf(']')
+		if (close === -1) return false
+
+		const inner = value.slice(1, close)
+		const rest = value.slice(close + 1)
+		if (rest !== '') {
+			if (!rest.startsWith(':') || !isValidPort(rest.slice(1))) return false
+		}
+		return isLoopbackIpv6(inner)
+	}
+
+	if (value.includes('[') || value.includes(']')) return false
+
+	const firstColon = value.indexOf(':')
+	if (firstColon === -1) return isLoopbackIpv4(value)
+
+	const lastColon = value.lastIndexOf(':')
+	if (firstColon === lastColon) {
+		const host = value.slice(0, firstColon)
+		const port = value.slice(firstColon + 1)
+		return isValidPort(port) && isLoopbackIpv4(host)
+	}
+
+	return isLoopbackIpv6(value)
+}
+
+function splitOutsideQuotes(input: string, delimiter: string): string[] | null {
+	const parts: string[] = []
+	let current = ''
+	let inQuotes = false
+	let escaped = false
+
+	for (let i = 0; i < input.length; i += 1) {
+		const ch = input[i]!
+		if (inQuotes) {
+			if (escaped) {
+				escaped = false
+				current += ch
+			} else if (ch === '\\') {
+				escaped = true
+				current += ch
+			} else if (ch === '"') {
+				inQuotes = false
+				current += ch
+			} else {
+				current += ch
+			}
+		} else if (ch === '"') {
+			inQuotes = true
+			current += ch
+		} else if (ch === delimiter) {
+			parts.push(current)
+			current = ''
+		} else {
+			current += ch
+		}
+	}
+
+	if (inQuotes || escaped) return null
+	parts.push(current)
+	return parts
+}
+
+function unquoteHeaderValue(raw: string): string | null {
+	if (!raw.startsWith('"')) {
+		return raw.includes('"') ? null : raw
+	}
+	if (raw.length < 2 || !raw.endsWith('"')) return null
+
+	let out = ''
+	for (let i = 1; i < raw.length - 1; i += 1) {
+		const ch = raw[i]!
+		if (ch === '\\') {
+			if (i + 1 >= raw.length - 1) return null
+			out += raw[i + 1]!
+			i += 1
+		} else if (ch === '"') {
+			return null
+		} else {
+			out += ch
+		}
+	}
+	return out
+}
+
+function isLoopbackForwardedHeader(value: string): boolean {
+	const elements = splitOutsideQuotes(value, ',')
+	if (!elements || elements.length === 0) return false
+
+	for (const element of elements) {
+		if (element.trim() === '') return false
+		const params = splitOutsideQuotes(element, ';')
+		if (!params) return false
+
+		let foundFor = false
+		for (const rawParam of params) {
+			const param = rawParam.trim()
+			if (param === '') continue
+
+			const eq = param.indexOf('=')
+			if (eq <= 0) return false
+
+			const name = param.slice(0, eq).trim().toLowerCase()
+			const rawVal = param.slice(eq + 1).trim()
+			if (rawVal === '') return false
+
+			const unquoted = unquoteHeaderValue(rawVal)
+			if (unquoted === null) return false
+
+			if (name === 'for') {
+				foundFor = true
+				if (!isLoopbackAddress(unquoted)) return false
+			}
+		}
+
+		if (!foundFor) return false
+	}
+
+	return true
+}
+
+function hasOnlyLoopbackProxyHeaders(headers: Headers): boolean {
+	const xff = headers.get('x-forwarded-for')
+	if (xff !== null) {
+		const hops = xff.split(',')
+		if (hops.length === 0 || !hops.every(isLoopbackAddress)) return false
+	}
+
+	const realIp = headers.get('x-real-ip')
+	if (realIp !== null && !isLoopbackAddress(realIp)) return false
+
+	const cfIp = headers.get('cf-connecting-ip')
+	if (cfIp !== null && !isLoopbackAddress(cfIp)) return false
+
+	const forwarded = headers.get('forwarded')
+	if (forwarded !== null && !isLoopbackForwardedHeader(forwarded)) return false
+
+	return true
 }
