@@ -77,6 +77,45 @@ export const noRedis: ResumableRedis = {
 	reader: () => Promise.reject(new Error('resumable: no redis'))
 }
 
+/** Registers an active stream in the resource's Redis hash (`streamId -> owner|expiresAtMs`) and ensures the key's TTL covers it. */
+export const REGISTER_RESOURCE_STREAM_SCRIPT = `
+redis.call('HSET', KEYS[1], ARGV[1], ARGV[2])
+local ttl = tonumber(ARGV[3])
+local cur = redis.call('PTTL', KEYS[1])
+if cur < ttl then
+  redis.call('PEXPIRE', KEYS[1], ttl)
+end
+return 1
+`
+
+/** Removes a finished stream from the resource's Redis hash. */
+export const UNREGISTER_RESOURCE_STREAM_SCRIPT = `
+return redis.call('HDEL', KEYS[1], ARGV[1])
+`
+
+/** Atomically reads and clears a resource's active streams hash, returning `[streamId, owner, ...]` for non-expired entries. */
+export const TAKE_RESOURCE_STREAMS_SCRIPT = `
+local entries = redis.call('HGETALL', KEYS[1])
+if #entries == 0 then return {} end
+redis.call('DEL', KEYS[1])
+local now = tonumber(ARGV[1])
+local active = {}
+for i = 1, #entries, 2 do
+  local sid = entries[i]
+  local val = entries[i + 1]
+  local sep = string.find(val, '|', 1, true)
+  if sep then
+    local owner = string.sub(val, 1, sep - 1)
+    local exp = tonumber(string.sub(val, sep + 1)) or 0
+    if exp > now then
+      active[#active + 1] = sid
+      active[#active + 1] = owner
+    end
+  end
+end
+return active
+`
+
 type Send = (command: string, args: string[]) => Promise<unknown>
 
 /** RESP2 replies are `[[key, entries]]`; Bun's RESP3 replies are `{ key: entries }`. */

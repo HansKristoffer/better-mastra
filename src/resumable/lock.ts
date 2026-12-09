@@ -15,6 +15,8 @@
  * stays resumable without blocking the next claim.
  */
 
+import { safeJsonParse } from 'hanzio'
+
 import {
 	consoleLogger,
 	type ResumableLogger,
@@ -26,7 +28,8 @@ import {
 export const CLAIM_SCRIPT = `
 local v = redis.call('GET', KEYS[1])
 if not v or string.sub(v, 1, 6) == 'grace|' then
-  redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
+  local next = ARGV[3] and #ARGV[3] > 0 and (ARGV[1] .. '|' .. ARGV[3]) or ARGV[1]
+  redis.call('SET', KEYS[1], next, 'PX', ARGV[2])
   return 1
 end
 return 0
@@ -39,7 +42,7 @@ if v and (v == ARGV[1] or string.sub(v, 1, #ARGV[1] + 1) == ARGV[1] .. '|') then
 end
 return 0
 `
-/** Frees the key while it holds the token; a written locator stays `ARGV[2]` ms as `grace|locator`. */
+/** Frees the key while it holds the token; a written stream locator stays `ARGV[2]` ms as `grace|locator`. */
 export const RELEASE_SCRIPT = `
 local v = redis.call('GET', KEYS[1])
 if not v then return 0 end
@@ -48,7 +51,7 @@ if v == ARGV[1] then
 end
 if string.sub(v, 1, #ARGV[1] + 1) == ARGV[1] .. '|' then
   local loc = string.sub(v, #ARGV[1] + 2)
-  if tonumber(ARGV[2]) > 0 and #loc > 0 then
+  if tonumber(ARGV[2]) > 0 and #loc > 0 and string.find(loc, '"streamId"', 1, true) then
     redis.call('SET', KEYS[1], 'grace|' .. loc, 'PX', ARGV[2])
   else
     redis.call('DEL', KEYS[1])
@@ -65,15 +68,20 @@ export interface ThreadLockOptions {
 	 * Shares the lock across replicas: `bunRedis` or `upstashRedis`.
 	 * Leave it out for one process (local development, a single instance).
 	 */
-	readonly redis?: Pick<ResumableRedis, 'eval'>
+	readonly redis?: Pick<ResumableRedis, 'eval'> &
+		Partial<Pick<ResumableRedis, 'get'>>
 	readonly keyPrefix?: string
 	readonly logger?: ResumableLogger
 }
 
 /** Claims a thread: its release, or null while another turn holds it. */
-export type ThreadLock = (thread: {
+export type ThreadLock = ((thread: {
 	readonly threadId: string
-}) => Promise<(() => Promise<void>) | null>
+	readonly resourceId?: string
+}) => Promise<(() => Promise<void>) | null>) & {
+	/** The `resourceId` currently holding `threadId`, or `null` when free or unknown. */
+	readonly resourceOf?: (threadId: string) => Promise<string | null>
+}
 
 /** A thread lock for `runChatTurn`'s and `createThreadHandlers`' `lock`. */
 export function createThreadLock(options: ThreadLockOptions = {}): ThreadLock {
@@ -92,7 +100,9 @@ export function createThreadLock(options: ThreadLockOptions = {}): ThreadLock {
  * write checks against the key.
  */
 export function createLock(options: {
-	readonly redis?: Pick<ResumableRedis, 'eval'> | undefined
+	readonly redis?:
+		| (Pick<ResumableRedis, 'eval'> & Partial<Pick<ResumableRedis, 'get'>>)
+		| undefined
 	readonly keyPrefix: string
 	/** How long a claim lives without renewal, which happens every third of it. */
 	readonly ttlMs: number
@@ -101,7 +111,11 @@ export function createLock(options: {
 	/** Starts every log message. */
 	readonly label: string
 	readonly logger?: ResumableLogger | undefined
-}): { lock: ThreadLock; tokenOf(threadId: string): string | undefined } {
+}): {
+	lock: ThreadLock
+	tokenOf(threadId: string): string | undefined
+	resourceOf(threadId: string): Promise<string | null>
+} {
 	const {
 		redis,
 		keyPrefix,
@@ -113,23 +127,50 @@ export function createLock(options: {
 	const soft = softRedis(label, logger)
 	/** The threads this process holds, so two turns here never both ask Redis. */
 	const tokens = new Map<string, string>()
+	/** The owner resource id for each thread currently held by this process. */
+	const resources = new Map<string, string>()
 
-	const lock: ThreadLock = async ({ threadId }) => {
+	const resourceOf = async (threadId: string): Promise<string | null> => {
+		const local = resources.get(threadId)
+		if (local !== undefined) return local
+		if (!redis?.get) return null
+		const raw = await soft('get', redis.get(keyPrefix + threadId))
+		if (!raw || raw.startsWith('grace|')) return null
+		const sep = raw.indexOf('|')
+		if (sep === -1) return null
+		const meta = safeJsonParse<{ resourceId?: unknown }>(
+			raw.slice(sep + 1)
+		).data
+		return typeof meta?.resourceId === 'string' ? meta.resourceId : null
+	}
+
+	const lockFn = async ({
+		threadId,
+		resourceId
+	}: {
+		readonly threadId: string
+		readonly resourceId?: string
+	}) => {
 		// Taken before any await, so two claims in one tick cannot both pass.
 		if (tokens.has(threadId)) return null
 		const token = crypto.randomUUID()
 		tokens.set(threadId, token)
+		if (resourceId !== undefined) resources.set(threadId, resourceId)
 
 		const free = () => {
-			if (tokens.get(threadId) === token) tokens.delete(threadId)
+			if (tokens.get(threadId) === token) {
+				tokens.delete(threadId)
+				resources.delete(threadId)
+			}
 		}
 		if (!redis) return async () => free()
 
 		const key = keyPrefix + threadId
-		const claimed = await soft(
-			'claim',
-			redis.eval(CLAIM_SCRIPT, [key], [token, ttlMs])
-		)
+		const args: (string | number)[] =
+			resourceId !== undefined
+				? [token, ttlMs, JSON.stringify({ resourceId })]
+				: [token, ttlMs]
+		const claimed = await soft('claim', redis.eval(CLAIM_SCRIPT, [key], args))
 
 		if (claimed === 0) {
 			free()
@@ -164,5 +205,7 @@ export function createLock(options: {
 		}
 	}
 
-	return { lock, tokenOf: (threadId) => tokens.get(threadId) }
+	const lock: ThreadLock = Object.assign(lockFn, { resourceOf })
+
+	return { lock, tokenOf: (threadId) => tokens.get(threadId), resourceOf }
 }

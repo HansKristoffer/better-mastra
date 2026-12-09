@@ -11,7 +11,7 @@ import { type Context, type Env, Hono } from 'hono'
 import type { z } from 'zod'
 
 import { parseChatTurnBody } from '../turn/body.js'
-import { chatErrorResponse } from '../turn/errors.js'
+import { chatErrorResponse, chatRefusal } from '../turn/errors.js'
 import { toChatStreamResponse } from '../turn/response.js'
 import type { ChatTurnRequest, ChatTurnResult } from '../turn/runChatTurn.js'
 import type { ChatRefusal, ChatTurnBody } from '../turn/types.js'
@@ -44,6 +44,12 @@ export interface ChatRouteOptions<
 	 */
 	ownsThread?(threadId: string, auth: TAuth): Promise<boolean | undefined>
 	/**
+	 * Optional CSRF/origin guard applied across `POST {path}`,
+	 * `GET {path}/:threadId/stream` and `POST {path}/:threadId/stop`.
+	 * When provided, requests for which it returns `false` are refused with 403.
+	 */
+	isAllowedOrigin?(origin: string | undefined): boolean
+	/**
 	 * The refusals the route answers itself, in the app's codes: a caller
 	 * without `auth` (`unauthenticated`), a body `bodySchema` rejects
 	 * (`invalid_request`), a thread that is not the caller's on reconnect or
@@ -65,15 +71,30 @@ export function createChatRoute<
 	const { resumable } = options
 	const refuse = (refusal: RouteRefusal) =>
 		chatErrorResponse(options.refusals?.[refusal] ?? refusal)
+	const checkOrigin = (c: Context<E>) =>
+		options.isAllowedOrigin && !options.isAllowedOrigin(c.req.header('origin'))
+			? chatErrorResponse('forbidden')
+			: undefined
 
 	if (resumable && !options.ownsThread) {
 		throw new Error('A resumable chat route needs ownsThread.')
 	}
 
 	app.post(options.path, async (c) => {
+		const originRefusal = checkOrigin(c)
+
+		if (originRefusal) return originRefusal
+
 		const auth = await options.auth(c)
 
 		if (!auth) return refuse('unauthenticated')
+
+		if (!isJsonContentType(c.req.header('content-type'))) {
+			const { code } = chatRefusal(
+				options.refusals?.invalid_request ?? 'invalid_request'
+			)
+			return chatErrorResponse({ code, status: 415 })
+		}
 
 		const json: unknown = await c.req.raw.json().catch(() => undefined)
 		const body = await parseChatTurnBody(options.bodySchema, json)
@@ -135,6 +156,10 @@ export function createChatRoute<
 	}
 
 	app.get(`${options.path}/:threadId/stream`, async (c) => {
+		const originRefusal = checkOrigin(c)
+
+		if (originRefusal) return originRefusal
+
 		const threadId = c.req.param('threadId')
 		const { refusal, exists } = await owned(c, threadId)
 
@@ -152,6 +177,10 @@ export function createChatRoute<
 	})
 
 	app.post(`${options.path}/:threadId/stop`, async (c) => {
+		const originRefusal = checkOrigin(c)
+
+		if (originRefusal) return originRefusal
+
 		const threadId = c.req.param('threadId')
 		const { refusal, exists } = await owned(c, threadId)
 
@@ -161,6 +190,11 @@ export function createChatRoute<
 	})
 
 	return app
+}
+
+function isJsonContentType(header: string | undefined): boolean {
+	if (!header) return false
+	return header.split(';', 1)[0]?.trim().toLowerCase() === 'application/json'
 }
 
 /** What the chat client retries once on its own, after a second (`createChatFetch`'s `retry.draining`). */

@@ -10,6 +10,11 @@ import {
 	type UpstashRedisLike,
 	upstashRedis
 } from './index'
+import {
+	REGISTER_RESOURCE_STREAM_SCRIPT,
+	TAKE_RESOURCE_STREAMS_SCRIPT,
+	UNREGISTER_RESOURCE_STREAM_SCRIPT
+} from './redis'
 
 /**
  * Shared in-memory Redis; each `client()` is one replica's connection with its
@@ -17,6 +22,7 @@ import {
  */
 class FakeRedis {
 	values = new Map<string, { value: string; expiresAt: number }>()
+	hashes = new Map<string, { fields: Map<string, string>; expiresAt: number }>()
 	streams = new Map<string, StreamEntry[]>()
 	channels = new Map<string, Set<(message: string) => void>>()
 	waiters = new Set<() => void>()
@@ -35,6 +41,11 @@ class FakeRedis {
 			const entry = this.values.get(key)
 			if (entry && entry.expiresAt <= Date.now()) this.values.delete(key)
 			return this.values.get(key)
+		}
+		const liveHash = (key: string) => {
+			const entry = this.hashes.get(key)
+			if (entry && entry.expiresAt <= Date.now()) this.hashes.delete(key)
+			return this.hashes.get(key)
 		}
 		const after = (key: string, id: string) =>
 			(this.streams.get(key) ?? []).filter((e) => Number(e.id) > Number(id))
@@ -58,7 +69,43 @@ class FakeRedis {
 		}
 		const redis: ResumableRedis = {
 			get: (key) => op(() => live(key)?.value ?? null),
-			eval: () => op(() => Promise.reject(new Error('no scripts here'))),
+			eval: (script, [key = ''], args) =>
+				op(() => {
+					if (script === REGISTER_RESOURCE_STREAM_SCRIPT) {
+						const [streamId, val, ttlMs] = args
+						let entry = liveHash(key)
+						if (!entry) {
+							entry = { fields: new Map(), expiresAt: 0 }
+							this.hashes.set(key, entry)
+						}
+						entry.fields.set(String(streamId), String(val))
+						entry.expiresAt = Math.max(
+							entry.expiresAt,
+							Date.now() + Number(ttlMs)
+						)
+						return 1
+					}
+					if (script === UNREGISTER_RESOURCE_STREAM_SCRIPT) {
+						const entry = liveHash(key)
+						return entry?.fields.delete(String(args[0])) ? 1 : 0
+					}
+					if (script === TAKE_RESOURCE_STREAMS_SCRIPT) {
+						const entry = liveHash(key)
+						if (!entry) return []
+						this.hashes.delete(key)
+						const now = Number(args[0])
+						const active: string[] = []
+						for (const [sid, val] of entry.fields) {
+							const sep = val.indexOf('|')
+							if (sep === -1) continue
+							const owner = val.slice(0, sep)
+							const exp = Number(val.slice(sep + 1)) || 0
+							if (exp > now) active.push(sid, owner)
+						}
+						return active
+					}
+					return Promise.reject(new Error('no scripts here'))
+				}),
 			expire: (_key, _seconds) => op(() => undefined),
 			publish: (channel, message) =>
 				op(() => {
@@ -880,4 +927,107 @@ test('multiplexed cross-replica streaming (xread) opens zero per-reconnect reade
 	expect(textOf(c2)).toBe('Hello!')
 	expect(textOf(c3)).toBe('Hello!')
 	expect(readerOpens).toBe(0)
+})
+
+test('stopByResource aborts all active turns for a resource locally without touching other resources or finished turns', async () => {
+	const streams = createResumableStreams({ logger: { warn() {} } })
+	open.push(streams)
+
+	const t1 = source()
+	const t2 = source()
+	const doneTurn = source()
+	const other = source()
+
+	const r1 = await streams.start({
+		threadKey: 't1',
+		resourceId: 'user-1',
+		...t1
+	})
+	const r2 = await streams.start({
+		threadKey: 't2',
+		resourceId: 'user-1',
+		...t2
+	})
+	const rDone = await streams.start({
+		threadKey: 't-done',
+		resourceId: 'user-1',
+		...doneTurn
+	})
+	const rOther = await streams.start({
+		threadKey: 't-other',
+		resourceId: 'user-2',
+		...other
+	})
+
+	doneTurn.begin()
+	doneTurn.end()
+	await collect(rDone)
+
+	expect(await streams.stopByResource('')).toBe(0)
+	expect(await streams.stopByResource('user-1')).toBe(2)
+
+	expect(t1.abort.signal.aborted).toBe(true)
+	expect(t1.abort.signal.reason).toBe('stop')
+	expect(t2.abort.signal.aborted).toBe(true)
+	expect(t2.abort.signal.reason).toBe('stop')
+	expect(doneTurn.abort.signal.aborted).toBe(false)
+	expect(other.abort.signal.aborted).toBe(false)
+
+	expect((await collect(r1)).at(-1)?.type).toBe('abort')
+	expect((await collect(r2)).at(-1)?.type).toBe('abort')
+
+	// Subsequent call finds nothing left to stop
+	expect(await streams.stopByResource('user-1')).toBe(0)
+
+	other.begin()
+	other.end()
+	expect((await collect(rOther)).at(-1)?.type).toBe('finish')
+})
+
+test('stopByResource stops active turns for a resource across replicas via Redis', async () => {
+	const { a, b } = setup()
+	const a1 = source()
+	const a2 = source()
+	const aOther = source()
+	const b1 = source()
+
+	const ra1 = await a.streams.start({
+		threadKey: 'a1',
+		resourceId: 'user-1',
+		...a1
+	})
+	const ra2 = await a.streams.start({
+		threadKey: 'a2',
+		resourceId: 'user-1',
+		...a2
+	})
+	const raOther = await a.streams.start({
+		threadKey: 'a-other',
+		resourceId: 'user-2',
+		...aOther
+	})
+	const rb1 = await b.streams.start({
+		threadKey: 'b1',
+		resourceId: 'user-1',
+		...b1
+	})
+	await tick()
+
+	// Stopping from replica B aborts its own turn AND both turns on replica A, leaving user-2 alone
+	expect(await b.streams.stopByResource('user-1')).toBe(3)
+	await tick()
+
+	expect(a1.abort.signal.aborted).toBe(true)
+	expect(a1.abort.signal.reason).toBe('stop')
+	expect(a2.abort.signal.aborted).toBe(true)
+	expect(b1.abort.signal.aborted).toBe(true)
+	expect(aOther.abort.signal.aborted).toBe(false)
+
+	expect((await collect(ra1)).at(-1)?.type).toBe('abort')
+	expect((await collect(ra2)).at(-1)?.type).toBe('abort')
+	expect((await collect(rb1)).at(-1)?.type).toBe('abort')
+
+	aOther.begin()
+	aOther.end()
+	expect((await collect(raOther)).at(-1)?.type).toBe('finish')
 })
