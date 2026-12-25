@@ -540,6 +540,55 @@ describe('createChatSession', () => {
 		expect(texts(chat.chat.messages)).toEqual(['Fra serveren'])
 	})
 
+	test('with resume, a stored page shown while reattaching is not the answer, so none running ends quietly', async () => {
+		let answerReattach!: (response: Response) => void
+		const server = fakeServer([
+			() =>
+				new Promise<Response>((resolve) => {
+					answerReattach = resolve
+				})
+		])
+		const chat = session(server, { resume: true })
+		const welcome: UIMessage = {
+			id: 'welcome',
+			role: 'assistant',
+			parts: [{ type: 'text', text: 'Hej! Hvad kan jeg hjælpe med?' }]
+		}
+
+		chat.resumeStream()
+		chat.showStored({ messages: [welcome], pendingChanges: [] })
+		await waitFor(() => server.requests.length === 1)
+		answerReattach(new Response(null, { status: 204 }))
+		await settled(chat)
+
+		expect(chat.getSnapshot().turn).toEqual({ kind: 'idle' })
+		expect(texts(chat.chat.messages)).toEqual(['Hej! Hvad kan jeg hjælpe med?'])
+	})
+
+	test('with resume, an answer still running shows under a stored page shown while reattaching', async () => {
+		const answer = heldStream(
+			textAnswer('Fra serveren', 'answer-2').slice(0, 1)
+		)
+		const server = fakeServer([answer.reply])
+		const chat = session(server, { resume: true })
+		const welcome: UIMessage = {
+			id: 'welcome',
+			role: 'assistant',
+			parts: [{ type: 'text', text: 'Hej!' }]
+		}
+
+		chat.resumeStream()
+		chat.showStored({ messages: [welcome], pendingChanges: [] })
+		await waitFor(() => server.requests.length === 1)
+		answer.send(textAnswer('Fra serveren', 'answer-2').slice(1))
+		await waitFor(() => chat.getSnapshot().turn.kind === 'streaming')
+		answer.end()
+		await settled(chat)
+
+		expect(chat.getSnapshot().turn).toEqual({ kind: 'idle' })
+		expect(texts(chat.chat.messages)).toEqual(['Hej!', 'Fra serveren'])
+	})
+
 	test('with resume, a reattached answer shows the question the thread had not stored yet', async () => {
 		const question: UIMessage = {
 			id: 'question-2',
